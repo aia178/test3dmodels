@@ -38,10 +38,18 @@ export interface JobRoomLike {
   obstacles: { kind: string; rect: [number, number, number, number]; yMin: number; yMax: number }[];
   meta: { model: string; n_views: number };
   views?: { n: number; w: number; h: number }[];
+  scale_source?: string;
+  has_mesh?: boolean;
+  diagnostics?: Record<string, unknown>;
   capture_quality?: { level: 'good' | 'poor'; reasons: string[]; disagreement_mm: number | null; overlap: number; n_photos: number; chunks?: number };
   surfaces?: { walls: { edge: number; file: string; coverage: number }[]; floor: { file: string; coverage: number; bbox: [number, number, number, number] } | null };
   /** 写真に写った印刷マーカーから出した、部屋に掛ける倍率（サーバーの roomfit.marker_scale） */
   marker_scale?: { factor: number | null; n: number; spread_pct?: number; size_m: number };
+}
+
+/** すでに縮尺合わせ済みか（実測・天井高・印刷マーカー・寸法入力を含む）。 */
+export function isCalibrated(room: Room): boolean {
+  return room.scale.status !== 'model_estimate' || room.measurements.some((m) => m.role === 'calibration');
 }
 
 /** マーカーの倍率を当てる条件: 2 か所以上（別の写真か別のマーカー）で測れて、ばらつきが小さいこと。1 か所だけだと外れに気づけない。 */
@@ -64,6 +72,9 @@ function applyJobGeometry(room: Room, jobId: string, jr: JobRoomLike, newId: () 
   const obstacles: Obstacle[] = jr.obstacles.map((o) => ({
     id: newId(), kind: 'unknown_vertical', rect: o.rect, yMin: o.yMin, yMax: o.yMax, confirm: 'auto',
   }));
+  const diag = jr.diagnostics ?? {};
+  const pipelineMode = typeof diag.pipeline_mode === 'string' ? diag.pipeline_mode : undefined;
+  const gpuBackend = typeof diag.gpu_backend === 'string' ? diag.gpu_backend : undefined;
   return touch({
     ...room, source: 'photo', outline, edges: jr.edge_status.map((s) => ({ status: s })),
     ceiling: { height: jr.ceiling_height, status: jr.ceiling_observed ? 'observed' : 'unobserved' },
@@ -71,12 +82,17 @@ function applyJobGeometry(room: Room, jobId: string, jr: JobRoomLike, newId: () 
     // 輪郭が変わると辺の番号が変わるため、辺に付けた設備と測定は引き継げない
     fixtures: [], measurements: [],
     scale: { factor: 1, status: 'model_estimate' }, hasPointCloud: true,
+    ...(jr.has_mesh ? { hasMesh: true } : { hasMesh: false }),
+    ...(pipelineMode ? { pipelineMode } : { pipelineMode: undefined }),
+    ...(gpuBackend ? { gpuBackend } : { gpuBackend: undefined }),
+    ...(jr.scale_source ? { scaleSource: jr.scale_source } : {}),
     job: { id: jobId, model: jr.meta.model, nPhotos: jr.meta.n_views },
     views: (jr.views ?? []).map((v) => ({ n: v.n, w: v.w, h: v.h })),
     surfaces: jr.surfaces && (jr.surfaces.walls.length || jr.surfaces.floor) ? {
       walls: jr.surfaces.walls.map((w) => ({ edge: w.edge, file: w.file })),
       ...(jr.surfaces.floor ? { floor: { file: jr.surfaces.floor.file, bbox: jr.surfaces.floor.bbox } } : {}),
       refOutline: outline,
+      refCeiling: jr.ceiling_height ?? 2.4,
     } : undefined,
     captureQuality: jr.capture_quality && { level: jr.capture_quality.level, reasons: jr.capture_quality.reasons, disagreementMm: jr.capture_quality.disagreement_mm, overlap: jr.capture_quality.overlap, nPhotos: jr.capture_quality.n_photos, ...(jr.capture_quality.chunks ? { chunks: jr.capture_quality.chunks } : {}) },
   }, `写真 ${jr.meta.n_views} 枚から復元`, true);
@@ -88,11 +104,13 @@ export function measurementLength(m: Pick<Measurement, 'a' | 'b' | 'ya' | 'yb'>)
   return m.ya != null && m.yb != null ? Math.hypot(flat, m.yb - m.ya) : flat;
 }
 
-/** 壁・床の写真の画像を、今の部屋の形に貼ってよいか（形を手で直していないか）。 */
+/** 壁・床の写真の画像を、今の部屋の形に貼ってよいか（輪郭や天井高を手で変えていないか）。 */
 export function surfacesUsable(room: Room): boolean {
   const s = room.surfaces;
   if (!s || s.refOutline.length !== room.outline.length) return false;
-  return s.refOutline.every((p, i) => dist(p, room.outline[i]) < 0.01);
+  if (!s.refOutline.every((p, i) => dist(p, room.outline[i]) < 0.01)) return false;
+  if (s.refCeiling != null && Math.abs((room.ceiling.height ?? 2.4) - s.refCeiling) >= 0.02) return false;
+  return true;
 }
 
 export function edgeLength(room: Room, i: number): number {
@@ -111,36 +129,50 @@ export function floorArea(room: Room): number {
 export function applyScale(room: Room, s: number, reason: string): Room {
   if (!(s > 0.2 && s < 5)) throw new Error('縮尺の補正量が大きすぎます。測った場所と長さを確認してください。');
   const sp = (p: Vec2) => v(p.x * s, p.z * s);
+  const outline = room.outline.map(sp);
   const obstacles = room.obstacles.map((o): Obstacle => {
     if (o.confirm === 'auto') return { ...o, rect: o.rect.map((t) => t * s) as Obstacle['rect'], yMin: o.yMin * s, yMax: o.yMax * s };
     const cx = ((o.rect[0] + o.rect[2]) / 2) * s, cz = ((o.rect[1] + o.rect[3]) / 2) * s;
     const hw = (o.rect[2] - o.rect[0]) / 2, hd = (o.rect[3] - o.rect[1]) / 2;
     return { ...o, rect: [cx - hw, cz - hd, cx + hw, cz + hd] };
   });
+  const fixtures = room.fixtures.map((f) => {
+    const a = outline[f.edgeIndex], b = outline[(f.edgeIndex + 1) % outline.length];
+    const len = a && b ? dist(a, b) : Infinity;
+    const raw = f.offset * s;
+    const offset = len <= f.width ? len / 2 : Math.max(f.width / 2, Math.min(len - f.width / 2, raw));
+    return { ...f, offset };
+  });
+  const nextFactor = Math.abs(room.scale.factor * s - 1) < 1e-9 ? 1 : room.scale.factor * s;
   return touch({
     ...room,
-    outline: room.outline.map(sp),
+    outline,
     obstacles,
-    fixtures: room.fixtures.map((f) => ({ ...f, offset: f.offset * s })),
+    fixtures,
     measurements: room.measurements.map((m) => ({ ...m, a: sp(m.a), b: sp(m.b), ya: m.ya == null ? undefined : m.ya * s, yb: m.yb == null ? undefined : m.yb * s })),
     ceiling: room.ceiling.height != null && room.ceiling.status === 'observed'
       ? { ...room.ceiling, height: room.ceiling.height * s } : room.ceiling,
-    scale: { factor: room.scale.factor * s, status: 'calibrated' },
+    scale: { factor: nextFactor, status: 'calibrated' },
     surfaces: room.surfaces && {
       ...room.surfaces,
       refOutline: room.surfaces.refOutline.map(sp),
+      ...(room.surfaces.refCeiling != null ? { refCeiling: room.surfaces.refCeiling * s } : {}),
       ...(room.surfaces.floor ? { floor: { ...room.surfaces.floor, bbox: room.surfaces.floor.bbox.map((t) => t * s) as [number, number, number, number] } } : {}),
     },
   }, reason, true);
 }
 
 export function addMeasurement(room: Room, m: Omit<Measurement, 'at'>): Room {
-  const withM = touch({ ...room, measurements: [...room.measurements, { ...m, at: stamp() }] }, `測定「${m.label}」を記録（${m.role === 'calibration' ? '縮尺合わせ' : '検証'}）`, m.role === 'validation');
-  if (m.role !== 'calibration') return withM;
+  if (m.role !== 'calibration') {
+    return touch({ ...room, measurements: [...room.measurements, { ...m, at: stamp() }] }, `測定「${m.label}」を記録（検証）`, true);
+  }
   const est = measurementLength(m);
   if (est < 0.05) throw new Error('2 点が近すぎます。離れた 2 点を選んでください。');
+  const s = m.measuredM / est;
+  const rec: Measurement = { ...m, appliedFactor: s, prevScaleStatus: room.scale.status, at: stamp() };
+  const withM = touch({ ...room, measurements: [...room.measurements, rec] }, `測定「${m.label}」を記録（縮尺合わせ）`, false);
   // 以前の縮尺合わせの記録は検証には数えられないので、役割はそのまま残す（評価では calibration を除外する）
-  return applyScale(withM, m.measuredM / est, `「${m.label}」の実測 ${Math.round(m.measuredM * 1000) / 10}cm で縮尺を合わせた`);
+  return applyScale(withM, s, `「${m.label}」の実測 ${Math.round(m.measuredM * 1000) / 10}cm で縮尺を合わせた`);
 }
 
 /**
@@ -154,7 +186,21 @@ export function calibrateByCeiling(room: Room, realHeightM: number): Room {
 }
 
 export function removeMeasurement(room: Room, id: string): Room {
-  return touch({ ...room, measurements: room.measurements.filter((m) => m.id !== id) }, '測定を削除', true);
+  const target = room.measurements.find((m) => m.id === id);
+  const rest = room.measurements.filter((m) => m.id !== id);
+  if (!target || target.role !== 'calibration') {
+    return touch({ ...room, measurements: rest }, '測定を削除', true);
+  }
+  // 縮尺合わせに使った測定を削除する場合は、その分の拡大縮小を元に戻す（二重の縮尺合わせを防ぐ）
+  const inv = target.appliedFactor != null ? 1 / target.appliedFactor : (room.scale.factor !== 1 ? 1 / room.scale.factor : 1);
+  const hasOtherCal = rest.some((m) => m.role === 'calibration');
+  const prevStatus = hasOtherCal ? 'calibrated' : (target.prevScaleStatus ?? (room.source === 'photo' ? 'model_estimate' : 'manual'));
+  const stripped = { ...room, measurements: rest };
+  if (Math.abs(inv - 1) < 1e-9 || !(inv > 0.2 && inv < 5)) {
+    return touch({ ...stripped, scale: { factor: room.scale.factor, status: prevStatus } }, '縮尺合わせの測定を削除', true);
+  }
+  const reverted = applyScale(stripped, inv, `縮尺合わせ「${target.label}」を削除し、縮尺を元に戻した`);
+  return { ...reverted, scale: { ...reverted.scale, status: prevStatus } };
 }
 
 export interface AccuracyRow { id: string; label: string; role: Measurement['role']; measuredM: number; estimatedM: number; errorM: number }

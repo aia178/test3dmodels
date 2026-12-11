@@ -70,14 +70,37 @@ def test_stale_raw_depth_is_not_used_and_fast_frames_are_skipped(tmp_path):
     _write_frame(tmp_path, 3, (3.0, 1.5, 0), (0, 0, 0, 1), good, ts=2.2)  # 0.2 秒で 2.8m 動いた = 位置が飛んでいる
     _write_frame(tmp_path, 4, (3.05, 1.5, 0), (0, 0, 0, 1), good, ts=3.2)
     _write_frame(tmp_path, 5, (3.1, 1.5, 0), (0, 0, 0, 1), good, ts=4.2)
+    _write_frame(tmp_path, 6, (3.15, 1.5, 0), (0, 0, 0, 1), good, ts=5.2)
     cap = load_capture(tmp_path)
     m = cap["meta"]
-    assert m["frames_raw_depth"] == 1 and m["frames_skipped_too_fast"] == 1
+    # 位置飛びの前後（x=0 側と x=3 側）を混ぜず、長い側の区間 (4, 5, 6) だけを採用すること
+    assert m["frames_skipped_too_fast"] == 1 and m["frames_skipped_jump_segment"] == 1
     assert m["frames_skipped_no_depth"] == 2 and m["n_views"] == 3
+    assert np.all(cap["cam2world"][:, 0, 3] > 3.0)
+
+
+def test_capture_error_has_code_and_quat_is_normalized():
+    err = CaptureError("msg")
+    assert err.code == "capture_error" and err.message == "msg"
+    R = quat_to_rot([0.0, 0.0, 0.0, 2.0])
+    assert np.allclose(R, np.eye(3))
+
+
+def test_unproject_handles_center_cropped_depth_aspect_ratio():
+    from roomfit.arcore_import import unproject
+
+    # 16:9 RGB (1920x1080) に対して 4:3 深度 (160x120) が来た場合、等方スケール（縦基準）で中央クロップされること
+    depth = np.full((120, 160), 2.0)
+    pts, _ = unproject(depth, FX, FY, CX, CY, 1920, 1080)
+    grid = pts.reshape(120, 160, 3)
+    # 水平・垂直の 1 画素あたり物理幅が等方 (dx ≈ dy) であること
+    dx = float(np.mean(np.diff(grid[60, :, 0])))
+    dy = float(np.mean(np.diff(grid[:, 80, 1])))
+    assert np.isclose(dx, dy, rtol=1e-4)
 
 
 def test_too_few_frames_gives_user_message(tmp_path):
     _write_frame(tmp_path, 0, (0, 1.5, 0), (0, 0, 0, 1), np.full((DH, DW), 2.0), ts=0.0)
     with pytest.raises(CaptureError) as e:
         load_capture(tmp_path)
-    assert "記録" in e.value.message
+    assert "記録" in e.value.message and e.value.code == "capture_error"

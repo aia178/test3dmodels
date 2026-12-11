@@ -8,7 +8,7 @@ import * as db from '../store/db';
 import { CmField, Notice, StatusChip, navigate, toast, useLive } from './common';
 import { Plan2D } from '../view/Plan2D';
 import { Scene3D } from '../view/Scene3D';
-import { useCloud, useSurfaces } from './cloud';
+import { useCloud, useMesh, useSurfaces } from './cloud';
 
 type Tab = 'add' | 'selected' | 'issues' | 'settings';
 
@@ -35,10 +35,14 @@ function EditorInner(props: { room: Room; furniture: Furniture[]; initial: Layou
   const [tab, setTab] = useState<Tab>(props.initial.items.length ? 'issues' : 'add');
   const [drag, setDrag] = useState<{ id: string; x: number; z: number } | null>(null);
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error'>('saved');
+  const [showMesh, setShowMesh] = useState(!!room.hasMesh);
   const [showCloud, setShowCloud] = useState(false);
-  const [showPhoto, setShowPhoto] = useState(true);
-  const cloud = useCloud(room.id, room.hasPointCloud && showCloud);
-  const surfaces = useSurfaces(room, mode === '3d' && showPhoto);
+  const [showPhoto, setShowPhoto] = useState(!room.hasMesh);
+  const [showCeiling, setShowCeiling] = useState(true);
+  const meshActive = !!room.hasMesh && showMesh;
+  const meshGlb = useMesh(room.id, mode === '3d' && meshActive);
+  const cloud = useCloud(room.id, room.hasPointCloud && showCloud && !meshActive);
+  const surfaces = useSurfaces(room, mode === '3d' && showPhoto && !showCloud && !meshActive);
 
   // ---- 保存: 変更のたびに少し待って保存。画面を離れる・隠れるときは待たずに保存。
   const latest = useRef(layout); latest.current = layout;
@@ -122,8 +126,10 @@ function EditorInner(props: { room: Room; furniture: Furniture[]; initial: Layou
         <div class="seg"><button class={mode === '2d' ? 'on' : ''} aria-pressed={mode === '2d'} onClick={() => setMode('2d')}>平面図</button><button class={mode === '3d' ? 'on' : ''} aria-pressed={mode === '3d'} onClick={() => setMode('3d')}>3D</button></div>
         <button onClick={doUndo} disabled={!undo.length} aria-label="元に戻す">↶ 元に戻す</button>
         <button onClick={doRedo} disabled={!redo.length} aria-label="やり直す">↷ やり直す</button>
-        {mode === '3d' && room.surfaces && <label class="check inline"><input type="checkbox" checked={showPhoto} onChange={(e) => setShowPhoto((e.target as HTMLInputElement).checked)} /> 壁と床に写真を貼る</label>}
-        {mode === '3d' && room.hasPointCloud && <label class="check inline"><input type="checkbox" checked={showCloud} onChange={(e) => setShowCloud((e.target as HTMLInputElement).checked)} /> 写真から復元した点</label>}
+        {mode === '3d' && room.hasMesh && <label class="check inline"><input type="checkbox" checked={meshActive} onChange={(e) => { const on = (e.target as HTMLInputElement).checked; setShowMesh(on); if (on) { setShowPhoto(false); setShowCloud(false); } }} /> 3Dメッシュ</label>}
+        {mode === '3d' && room.surfaces && <label class="check inline"><input type="checkbox" checked={showPhoto && !showCloud && !meshActive} onChange={(e) => { const on = (e.target as HTMLInputElement).checked; setShowPhoto(on); if (on) { setShowCloud(false); setShowMesh(false); } }} /> 壁と床に写真を貼る</label>}
+        {mode === '3d' && room.hasPointCloud && <label class="check inline"><input type="checkbox" checked={showCloud && !meshActive} onChange={(e) => { const on = (e.target as HTMLInputElement).checked; setShowCloud(on); if (on) { setShowPhoto(false); setShowMesh(false); } }} /> 写真から復元した点</label>}
+        {mode === '3d' && room.ceiling.height != null && !showCloud && !meshActive && <label class="check inline"><input type="checkbox" checked={showCeiling} onChange={(e) => setShowCeiling((e.target as HTMLInputElement).checked)} /> 天井を表示</label>}
         <span class="spacer" />
         <StatusChip status="problem" count={nProblem} /><StatusChip status="needs_check" count={nCheck} />
       </div>
@@ -131,7 +137,7 @@ function EditorInner(props: { room: Room; furniture: Furniture[]; initial: Layou
         <div class="split-view">
           {mode === '2d'
             ? <Plan2D room={room} items={viewItems} selectedId={sel} issue={issue} issueTargets={targets} onSelect={select} onMove={onMove} showLengths />
-            : <Scene3D room={room} items={viewItems} selectedId={sel} issue={issue} issueTargets={targets} cloud={cloud?.pos} cloudColors={cloud?.col} showCloud={showCloud} surfaces={showPhoto ? surfaces : null} onSelect={select} onMove={onMove} />}
+            : <Scene3D room={room} items={viewItems} selectedId={sel} issue={issue} issueTargets={targets} meshGlb={meshActive ? meshGlb : null} showMesh={meshActive} cloud={showCloud && !meshActive ? cloud?.pos : null} cloudColors={showCloud && !meshActive ? cloud?.col : null} showCloud={showCloud && !meshActive} showCeiling={showCeiling} surfaces={showPhoto && !showCloud && !meshActive ? surfaces : null} onSelect={select} onMove={onMove} />}
         </div>
         <div class="split-panel">
           <div class="seg" role="tablist">

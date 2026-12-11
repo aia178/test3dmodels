@@ -13,11 +13,13 @@ from pathlib import Path
 
 import numpy as np
 
-from .arcore_import import CaptureError
+from .arcore_import import ARCORE_UP, CaptureError
 from .structure import StructureError, StructureParams, build_room_structure
 
 CLOUD_MAX_POINTS = 600_000
 CONF_DROP_PERCENTILE = 15  # 信頼度の低い点を捨てる割合。誤差の大きさへは換算しない。
+MVCONF_MIN = 0.25          # 写真のみ多視点ジョブでの補助マルチビュー整合性しきい値（structure.py には使わない）
+MVCONF_MIN_KEEP_RATIO = 0.25  # 通過率がこれ未満なら学習信頼度へフォールバックする
 
 
 def write_status(job_dir: Path, **kw) -> None:
@@ -197,7 +199,8 @@ def encode_xyz_mm(xyz_room: np.ndarray) -> bytes:
     return q.tobytes()
 
 
-def export_views(grids: list[tuple[np.ndarray, np.ndarray]], images: np.ndarray, T: np.ndarray, job_dir: Path) -> list[dict]:
+def export_views(grids: list[tuple[np.ndarray, np.ndarray]], images: np.ndarray, T: np.ndarray, job_dir: Path,
+                 extra_masks: list[np.ndarray] | None = None) -> list[dict]:
     """写真の上で 2 点を選んで測るためのデータ。views/NNN.jpg（モデルが見た画像）と views/NNN.xyz（各画素の部屋座標）。"""
     from PIL import Image
 
@@ -205,12 +208,80 @@ def export_views(grids: list[tuple[np.ndarray, np.ndarray]], images: np.ndarray,
     vdir.mkdir(exist_ok=True)
     meta = []
     for i, (mask, xyz) in enumerate(grids):
-        room = xyz.astype(np.float64) @ T[:3, :3].T + T[:3, 3]
+        use_mask = mask if extra_masks is None else (mask & extra_masks[i])
+        xyz_use = xyz if extra_masks is None else np.where(use_mask[..., None], xyz, np.nan)
+        room = xyz_use.astype(np.float64) @ T[:3, :3].T + T[:3, 3]
         (vdir / f"{i:03d}.xyz").write_bytes(encode_xyz_mm(room))
         Image.fromarray(images[i]).save(vdir / f"{i:03d}.jpg", "JPEG", quality=90)
-        meta.append({"n": i, "w": int(mask.shape[1]), "h": int(mask.shape[0]), "valid": round(float(mask.mean()), 4)})
+        meta.append({"n": i, "w": int(mask.shape[1]), "h": int(mask.shape[0]), "valid": round(float(use_mask.mean()), 4)})
     (vdir / "views.json").write_text(json.dumps(meta), encoding="utf-8")
     return meta
+
+
+def compute_photo_mvconf_masks(raw: dict, grids: list[tuple[np.ndarray, np.ndarray]] | None = None,
+                               min_conf: float = MVCONF_MIN, min_keep_ratio: float = MVCONF_MIN_KEEP_RATIO
+                               ) -> tuple[np.ndarray | None, list[np.ndarray] | None, dict]:
+    """写真のみの多視点ジョブ（>=3 枚・AR 姿勢なし）で、MapAnything のマルチビュー深度整合性信頼度を計算する。
+    structure.py には使わず、cloud.bin と views/NNN.xyz の補助ノイズ除去にのみ使う。
+    通過率が min_keep_ratio 未満、または必要データ不足時は安全に None を返して学習信頼度へフォールバックする。"""
+    meta = raw.get("meta") or {}
+    posed = (meta.get("ar_frames") or {}).get("posed") or []
+    if any(posed):
+        return None, None, {"applied": False, "reason": "ar_posed"}
+    if "cam2world" not in raw or len(raw["cam2world"]) < 3:
+        return None, None, {"applied": False, "reason": "few_views"}
+    if "valid_bits" not in raw or "intrinsics" not in raw or "image_hw" not in raw:
+        return None, None, {"applied": False, "reason": "missing_fields"}
+    # compute_multiview_depth_confidence は全 view が同一解像度であることを前提とする
+    hw0 = tuple(int(x) for x in raw["image_hw"][0])
+    if any(tuple(int(x) for x in hw) != hw0 for hw in raw["image_hw"]):
+        return None, None, {"applied": False, "reason": "mixed_hw"}
+    try:
+        import torch
+        from mapanything.utils.multiview_confidence import compute_multiview_depth_confidence
+    except Exception:
+        return None, None, {"applied": False, "reason": "unavailable"}
+
+    grids = grids if grids is not None else view_grids(raw)
+    try:
+        depth_z_list, intr_list, pose_list, mask_list = [], [], [], []
+        for v, (mask, xyz) in enumerate(grids):
+            c2w = np.asarray(raw["cam2world"][v], dtype=np.float64)
+            K = np.asarray(raw["intrinsics"][v], dtype=np.float64)
+            R, t = c2w[:3, :3], c2w[:3, 3]
+            z_cam = np.zeros(mask.shape, dtype=np.float32)
+            if mask.any():
+                zv = ((xyz[mask].astype(np.float64) - t) @ R[:, 2]).astype(np.float32)
+                z_cam[mask] = np.where(np.isfinite(zv) & (zv > 0.0), zv, 0.0)
+            valid_m = mask & (z_cam > 0.0)
+            depth_z_list.append(torch.from_numpy(z_cam)[None, ..., None])
+            intr_list.append(torch.from_numpy(K.astype(np.float32))[None])
+            pose_list.append(torch.from_numpy(c2w.astype(np.float32))[None])
+            mask_list.append(torch.from_numpy(valid_m)[None])
+        with torch.inference_mode():
+            mv_list = compute_multiview_depth_confidence(
+                depth_z=depth_z_list,
+                intrinsics=intr_list,
+                camera_poses=pose_list,
+                depth_assoc_abs_thresh=0.02,
+                depth_assoc_rel_thresh=0.02,
+                depth_masks=mask_list,
+            )
+        view_masks: list[np.ndarray] = []
+        pt_masks: list[np.ndarray] = []
+        for mc, (mask, _) in zip(mv_list, grids):
+            vm = (mc[0].float().cpu().numpy() >= min_conf) & mask
+            view_masks.append(vm)
+            pt_masks.append(vm[mask])
+        pt_ok = np.concatenate(pt_masks) if pt_masks else np.zeros(0, dtype=bool)
+        if len(pt_ok) != len(raw["points"]):
+            return None, None, {"applied": False, "reason": "length_mismatch"}
+        keep_ratio = float(pt_ok.mean()) if len(pt_ok) else 0.0
+        if keep_ratio < min_keep_ratio:
+            return None, None, {"applied": False, "reason": "low_coverage", "keep_ratio": round(keep_ratio, 3)}
+        return pt_ok, view_masks, {"applied": True, "threshold": min_conf, "keep_ratio": round(keep_ratio, 3)}
+    except Exception:
+        return None, None, {"applied": False, "reason": "error"}
 
 
 def structure_from_raw(raw: dict, job_dir: Path) -> dict:
@@ -218,10 +289,29 @@ def structure_from_raw(raw: dict, job_dir: Path) -> dict:
     pts, conf = raw["points"].astype(np.float64), raw["conf"]
     keep = conf >= np.percentile(conf, CONF_DROP_PERCENTILE)
     pts_k, cam_k, col_k = pts[keep], raw["cam_index"][keep], raw["colors"][keep]
-    res = build_room_structure(pts_k, raw["cam2world"], cam_k, StructureParams())
+    meta_in = raw.get("meta") or {}
+    up_hint = meta_in.get("ar_up_world")
+    if up_hint is None and meta_in.get("model") == "arcore-depth":
+        up_hint = ARCORE_UP
+    # structure.py には常に学習信頼度 keep を使う（mvconf による壁輪郭の細分化を防ぐ）
+    res = build_room_structure(pts_k, raw["cam2world"], cam_k, StructureParams(), up_hint=up_hint)
     T = res.T_room_from_world
-    room_pts = (pts_k @ T[:3, :3].T + T[:3, 3]).astype(np.float32)
-    col_eq, color_diag = equalize_view_colors(room_pts, col_k, cam_k)
+
+    # 写真のみ多視点ジョブでは、cloud.bin と views/NNN.xyz に補助 mvconf >= 0.25 ノイズ除去を適用（<25% 時は安全にフォールバック）
+    grids = view_grids(raw) if "valid_bits" in raw and "view_images" in raw else None
+    mv_pt_ok, mv_view_masks, mv_diag = compute_photo_mvconf_masks(raw, grids=grids)
+    cloud_keep = keep
+    if mv_pt_ok is not None:
+        comb = keep & mv_pt_ok
+        if len(comb) and float(comb.mean()) >= MVCONF_MIN_KEEP_RATIO:
+            cloud_keep = comb
+        else:
+            mv_view_masks = None
+            mv_diag = {"applied": False, "reason": "low_combined_coverage",
+                       "keep_ratio": round(float(comb.mean()), 3) if len(comb) else 0.0}
+    pts_c, cam_c, col_c = pts[cloud_keep], raw["cam_index"][cloud_keep], raw["colors"][cloud_keep]
+    room_pts = (pts_c @ T[:3, :3].T + T[:3, 3]).astype(np.float32)
+    col_eq, color_diag = equalize_view_colors(room_pts, col_c, cam_c)
     cp, cc = voxel_downsample(room_pts, col_eq, CLOUD_MAX_POINTS)
     with open(job_dir / "cloud.bin", "wb") as f:
         f.write(cp.astype("<f4").tobytes())
@@ -240,11 +330,12 @@ def structure_from_raw(raw: dict, job_dir: Path) -> dict:
         "cameras": cams.round(4).tolist(),
         "T_room_from_world": T.round(6).tolist(),
         "cloud_points": int(len(cp)),
-        "views": export_views(view_grids(raw), raw["view_images"], T, job_dir) if "valid_bits" in raw and "view_images" in raw else [],
+        "has_mesh": (job_dir / "mesh.glb").exists(),
+        "views": export_views(grids, raw["view_images"], T, job_dir, extra_masks=mv_view_masks) if grids is not None else [],
         "scale_status": "model_estimate",
         "scale_source": scale_source(raw["meta"]),
         "capture_quality": capture_quality(raw),
-        "diagnostics": {**res.diagnostics, **color_diag},
+        "diagnostics": {**res.diagnostics, **color_diag, "mvconf": mv_diag},
         "meta": raw["meta"],
     }
     (job_dir / "room.json").write_text(json.dumps(room, ensure_ascii=False), encoding="utf-8")
@@ -260,6 +351,19 @@ def scale_source(meta: dict) -> str:
     return "ar_pose_weak" if (meta.get("pose_check") or {}).get("scale_cue") == "weak" else "ar_pose"
 
 
+def _ar_up_in_world(raw_c2w: np.ndarray, ar_c2ws: list[np.ndarray]) -> list[float] | None:
+    """ARCore の重力上方向 (+Y) を、MapAnything 出力の世界座標系へ写した単位ベクトルを返す。"""
+    if len(raw_c2w) == 0 or len(raw_c2w) != len(ar_c2ws):
+        return None
+    ups = []
+    for T_out, T_ar in zip(raw_c2w, ar_c2ws):
+        up_cam = np.asarray(T_ar, dtype=np.float64)[:3, :3].T @ ARCORE_UP
+        ups.append(np.asarray(T_out, dtype=np.float64)[:3, :3] @ up_cam)
+    mean_up = np.mean(ups, axis=0)
+    norm = float(np.linalg.norm(mean_up))
+    return (mean_up / norm).tolist() if norm > 0.3 else None
+
+
 def run_ar_capture(zip_path: Path, job_dir: Path) -> dict:
     """撮影アプリの記録（zip）から復元する。写真と内部パラメータは全コマ、AR の位置は検算に通った区間のコマにだけ渡す（roomfit.ar_views）。"""
     from .ar_views import build_views, extract_capture, plan_views
@@ -272,17 +376,22 @@ def run_ar_capture(zip_path: Path, job_dir: Path) -> dict:
     raw = run_mapanything(paths, on_stage=lambda s: write_status(job_dir, stage=s), views=views)
     raw["meta"]["pose_check"] = plan["pose_check"]
     raw["meta"]["ar_frames"] = {"ids": plan["ids"], "posed": plan["posed"]}
+    if "cam2world" in raw:
+        up_w = _ar_up_in_world(raw["cam2world"], plan["c2w"])
+        if up_w is not None:
+            raw["meta"]["ar_up_world"] = up_w
     return raw
 
 
 def run_chunked(imgs: list[Path], chunks: list[list[int]], job_dir: Path) -> dict:
     """写真が多いとき: 範囲に分けて順に復元し、共通の写真でつなぐ（roomfit.stitch）。
     進み具合は「何範囲中の何番目か」だけを status に書く（実際に数えられるものだけ）。途中の結果は chunks/ に残し、再実行ではやり直さない。"""
-    from .reconstruct import load_model, load_raw, run_mapanything, save_raw
+    from .reconstruct import choose_target_size, load_model, load_raw, run_mapanything, save_raw
     from .stitch import merge_raws
 
     cdir = job_dir / "chunks"
     cdir.mkdir(exist_ok=True)
+    target_size = choose_target_size(imgs)
     model, raws = None, []
     for k, idx in enumerate(chunks):
         p = cdir / f"{k:02d}.npz"
@@ -292,7 +401,7 @@ def run_chunked(imgs: list[Path], chunks: list[list[int]], job_dir: Path) -> dic
         if model is None:
             model = load_model()
         write_status(job_dir, stage="inferring", chunk=k + 1, chunks=len(chunks))
-        raw = run_mapanything([imgs[i] for i in idx], model=model)
+        raw = run_mapanything([imgs[i] for i in idx], model=model, target_size=target_size)
         save_raw(raw, p)
         raws.append(raw)
     del model
@@ -317,25 +426,39 @@ def save_surfaces(surf: dict, out_dir: Path) -> dict:
     return info
 
 
-def job_views(raw: dict, room: dict, job_dir: Path) -> list | None:
+def job_views(raw: dict, room: dict, job_dir: Path, T_override: np.ndarray | None = None) -> list | None:
     """元の写真と、写真ごとに各画素が見ている 3D の点（部屋座標）をそろえる（壁の写真貼りとマーカーの縮尺合わせで使う）。
-    元の写真が無い・数が合わないなどで作れなければ None。"""
+    元の写真が無い・数が合わないなどで作れなければ None。ARCore 記録（capture/NNN.jpg）にも対応する。"""
     from PIL import Image, ImageOps
 
+    from .reconstruct import sort_paths_by_exif
     from .textures import ViewData, photo_mapping
 
     if "valid_bits" not in raw:
         return None
-    ups = sorted((job_dir / "upload").iterdir()) if (job_dir / "upload").exists() else []
     pres = sorted((job_dir / "images").glob("*.jpg"))
-    if not ups or len(ups) != len(raw["cam2world"]) or len(pres) != len(ups):
-        return None
-    T = np.array(room["T_room_from_world"])
+    n_views = len(raw["cam2world"])
+    ar_frames = (raw.get("meta") or {}).get("ar_frames")
+    ar_mode = bool(ar_frames and (job_dir / "capture").exists())
+    if ar_mode:
+        ids = ar_frames.get("ids") or []
+        ups = [job_dir / "capture" / f"{fid}.jpg" for fid in ids]
+        if len(ups) != n_views or len(pres) != n_views or not all(p.exists() for p in ups):
+            return None
+    else:
+        raw_ups = sorted((job_dir / "upload").iterdir()) if (job_dir / "upload").exists() else []
+        ups = sort_paths_by_exif(raw_ups)
+        if not ups or len(ups) != n_views or len(pres) != len(ups):
+            return None
+    T = np.asarray(T_override if T_override is not None else room["T_room_from_world"], dtype=np.float64)
     views = []
     for v, (mask, xyz) in enumerate(view_grids(raw)):
         grid = xyz.astype(np.float64) @ T[:3, :3].T + T[:3, 3]
         with Image.open(ups[v]) as im:
-            photo = np.asarray(ImageOps.exif_transpose(im).convert("RGB"))
+            if ar_mode:
+                photo = np.asarray(im.convert("RGB").rotate(-90, expand=True))
+            else:
+                photo = np.asarray(ImageOps.exif_transpose(im).convert("RGB"))
         with Image.open(pres[v]) as im:
             pw = im.size
         views.append(ViewData(cam2room=T @ raw["cam2world"][v], K=raw["intrinsics"][v], grid_room=grid, photo=photo,
@@ -347,10 +470,14 @@ def add_surfaces(raw: dict, room: dict, job_dir: Path, views: list | None = None
     """壁と床に元の写真を貼った画像を作り、room.json に "surfaces" として書き足す（roomfit.textures）。"""
     from .textures import make_surfaces
 
-    views = views if views is not None else job_views(raw, room, job_dir)
-    if views is None:
+    T_plan = (room.get("diagnostics") or {}).get("T_plan_from_world")
+    if views is None or T_plan is not None:
+        surf_views = job_views(raw, room, job_dir, T_override=np.array(T_plan, dtype=np.float64) if T_plan is not None else None)
+    else:
+        surf_views = views
+    if surf_views is None:
         return
-    info = save_surfaces(make_surfaces(room["outline"], room["edge_status"], room["ceiling_height"], views), job_dir)
+    info = save_surfaces(make_surfaces(room["outline"], room["edge_status"], room["ceiling_height"], surf_views), job_dir)
     room["surfaces"] = info
     (job_dir / "room.json").write_text(json.dumps(room, ensure_ascii=False), encoding="utf-8")
 
@@ -369,13 +496,56 @@ def add_marker_scale(room: dict, job_dir: Path, views: list | None) -> None:
     (job_dir / "room.json").write_text(json.dumps(room, ensure_ascii=False), encoding="utf-8")
 
 
+def _resolve_data_dir(job_dir: Path) -> Path:
+    env_dir = os.environ.get("ROOMFIT_DATA_DIR")
+    if env_dir:
+        return Path(env_dir)
+    if job_dir.parent.name == "jobs":
+        return job_dir.parents[1]
+    return job_dir.parent
+
+
+def _local_recon_available() -> bool:
+    import importlib.util
+
+    return importlib.util.find_spec("torch") is not None and importlib.util.find_spec("mapanything") is not None
+
+
 def main(job_dir: Path) -> int:
-    from .reconstruct import load_raw, preprocess_images, run_mapanything, save_raw
+    from .reconstruct import load_raw, preprocess_images, run_mapanything, save_raw, sort_paths_by_exif
+    from .remote_gpu import RemoteGpuError, load_gpu_config, run_remote_gpu_job
     from .stitch import plan_chunks
 
     t0 = time.time()
     try:
         raw_path = job_dir / "raw.npz"
+        if not raw_path.exists():
+            cfg = load_gpu_config(_resolve_data_dir(job_dir))
+            if cfg.get("enabled") and cfg.get("url"):
+                src_up = sorted((job_dir / "upload").iterdir()) if (job_dir / "upload").exists() else []
+                is_capture = len(src_up) == 1 and src_up[0].suffix.lower() == ".zip"
+                try:
+                    room = run_remote_gpu_job(
+                        cfg,
+                        job_dir,
+                        is_capture=is_capture,
+                        progress_cb=lambda s: write_status(job_dir, stage=s),
+                    )
+                    room["has_mesh"] = (job_dir / "mesh.glb").exists()
+                    (job_dir / "room.json").write_text(json.dumps(room, ensure_ascii=False), encoding="utf-8")
+                    write_status(job_dir, stage="done", seconds=round(time.time() - t0, 1))
+                    return 0
+                except RemoteGpuError as e:
+                    if cfg.get("fallback_to_cpu") and _local_recon_available():
+                        # トークンは絶対に出力しない。利用者向けの安全なメッセージのみ記録して CPU へ切り替える
+                        (job_dir / "gpu_fallback.log").write_text(
+                            f"fallback_to_cpu: [{e.code}] {e.message}\n", encoding="utf-8"
+                        )
+                        write_status(job_dir, stage="preprocessing", gpu_fallback=e.message)
+                    else:
+                        write_status(job_dir, stage="failed", error_code=e.code, error_message=e.message)
+                        return 2
+
         if raw_path.exists():
             raw = load_raw(raw_path)  # 同じ入力での再実行では重い推論をやり直さない
         else:
@@ -384,6 +554,7 @@ def main(job_dir: Path) -> int:
             if len(src) == 1 and src[0].suffix == ".zip":
                 raw = run_ar_capture(src[0], job_dir)
             else:
+                src = sort_paths_by_exif(src)
                 imgs = preprocess_images(src, job_dir / "images")
                 write_status(job_dir, stage="loading_model")  # ライブラリの読み込みだけでも時間がかかる
                 chunks = plan_chunks(len(imgs))
@@ -410,7 +581,7 @@ def main(job_dir: Path) -> int:
         write_status(job_dir, stage="done", seconds=round(time.time() - t0, 1))
         return 0
     except (StructureError, CaptureError) as e:
-        write_status(job_dir, stage="failed", error_code=e.code, error_message=e.message)
+        write_status(job_dir, stage="failed", error_code=getattr(e, "code", "capture_error"), error_message=e.message)
         return 2
     except MemoryError:
         write_status(job_dir, stage="failed", error_code="out_of_memory",

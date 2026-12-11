@@ -110,3 +110,30 @@ def test_merge_default_keeps_each_chunk_size():
 def test_merge_single_is_passthrough():
     r = _raw(list(range(5)))
     assert merge_raws([r]) is r
+
+
+def test_robust_similarity_handles_heavy_gross_outliers():
+    """40% が 20m 級の大きな外れ値（窓外の遠景など）でも RANSAC 初期化で正確に復元できること。"""
+    rng = np.random.default_rng(11)
+    src = rng.normal(size=(4000, 3))
+    R = _rot([0, 1, 0], 32)
+    dst = src @ R.T * 1.12 + [0.4, -0.1, 0.2]
+    dst[:1600] += rng.normal(scale=20.0, size=(1600, 3))  # 40% が巨大外れ値
+    s, r, t, res = robust_similarity(src, dst)
+    assert s == pytest.approx(1.12, abs=5e-3)
+    assert np.allclose(r, R, atol=5e-3)
+
+
+def test_global_refine_runs_for_two_chunks():
+    """2 チャンク (K=2) でも global_refine が Huber+LM で動作し、回転・並進を厳密に復元すること。"""
+    from roomfit.stitch import global_refine
+
+    rng = np.random.default_rng(1)
+    c0 = rng.uniform(0, 2, (4000, 3))
+    dR = _rot([0, 1, 0], 2.0)
+    dt = np.array([0.04, 0.01, -0.02])
+    c1 = (c0 - dt) @ dR
+    Rs, Ts, used = global_refine([c0, c1], [np.eye(3), np.eye(3)], [np.zeros(3), np.zeros(3)], rounds=12, min_pairs=500)
+    assert len(used) == 1 and used[0]["a"] == 0 and used[0]["b"] == 1
+    assert np.allclose(Rs[1], dR, atol=1e-4)
+    assert np.allclose(Ts[1], dt, atol=1e-4)

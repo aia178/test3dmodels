@@ -10,24 +10,35 @@ export interface Pick3 { x: number; y: number; z: number; u: number; v: number; 
 
 const INVALID = -32768;
 
-/** 画素 (u,v) のまわり 5×5 で、値のある画素の中央値をとる（1 画素だけのはずれ値を避ける）。 */
+/** 画素 (u,v) のまわり 5×5 で、実在する 3D 点のうち中央値に最も近い点を選ぶ（はずれ値と境界での合成点を避ける）。 */
 export function lookupXyz(xyz: Int16Array, w: number, h: number, u: number, v: number, scale: number): { x: number; y: number; z: number } | null {
+  const pts: { x: number; y: number; z: number }[] = [];
   const xs: number[] = [], ys: number[] = [], zs: number[] = [];
+  const u0 = Math.floor(u), v0 = Math.floor(v);
   for (let dv = -2; dv <= 2; dv++) for (let du = -2; du <= 2; du++) {
-    const uu = Math.round(u) + du, vv = Math.round(v) + dv;
+    const uu = u0 + du, vv = v0 + dv;
     if (uu < 0 || vv < 0 || uu >= w || vv >= h) continue;
     const i = (vv * w + uu) * 3;
     if (xyz[i] === INVALID) continue;
-    xs.push(xyz[i]); ys.push(xyz[i + 1]); zs.push(xyz[i + 2]);
+    const x = xyz[i], y = xyz[i + 1], z = xyz[i + 2];
+    pts.push({ x, y, z });
+    xs.push(x); ys.push(y); zs.push(z);
   }
-  if (xs.length < 5) return null;
+  if (pts.length < 5) return null;
   const med = (a: number[]) => { a.sort((p, q) => p - q); return a[a.length >> 1]; };
-  return { x: (med(xs) / 1000) * scale, y: (med(ys) / 1000) * scale, z: (med(zs) / 1000) * scale };
+  const mx = med(xs), my = med(ys), mz = med(zs);
+  let best = pts[0], bestD = Infinity;
+  for (const p of pts) {
+    const dx = p.x - mx, dy = p.y - my, dz = p.z - mz;
+    const d = dx * dx + dy * dy + dz * dz;
+    if (d < bestD) { bestD = d; best = p; }
+  }
+  return { x: (best.x / 1000) * scale, y: (best.y / 1000) * scale, z: (best.z / 1000) * scale };
 }
 
 export const pickDistance = (a: Pick3, b: Pick3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 
-export function PhotoMeasure(props: { room: Room; picks: Pick3[]; onPicks: (p: Pick3[]) => void }) {
+export function PhotoMeasure(props: { room: Room; picks: Pick3[]; onPicks: (p: Pick3[]) => void; onRefining?: (busy: boolean) => void }) {
   const views = props.room.views ?? [];
   const [n, setN] = useState(views[0]?.n ?? 0);
   const [thumbs, setThumbs] = useState<Record<number, string>>({});
@@ -38,8 +49,10 @@ export function PhotoMeasure(props: { room: Room; picks: Pick3[]; onPicks: (p: P
   const [snapOn, setSnapOn] = useState(true);
   const [snapped, setSnapped] = useState<boolean[]>([]);
   const [multi, setMulti] = useState<{ n: number; lo: number; hi: number } | null>(null);
+  const [refining, setRefining] = useState(false);
   const cache = useRef(new Map<number, SnapImage>());
   const run = useRef(0);
+  const setRefiningState = (busy: boolean) => { setRefining(busy); props.onRefining?.(busy); };
 
   /** ほかの写真の、明るさと 3D 位置を読み込む（最初に必要になったときだけ）。 */
   const loadView = async (v: { n: number; w: number; h: number }): Promise<SnapImage | null> => {
@@ -61,17 +74,24 @@ export function PhotoMeasure(props: { room: Room; picks: Pick3[]; onPicks: (p: P
 
   /** 選んだ 2 点を、ほかの写真でも測り、中央値に合わせて長さを直す（2 点の中点は動かさない）。 */
   const refineAcross = async (a: Snapped, b: Snapped, picks: Pick3[]) => {
+    const base = Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+    if (base < 1e-4) return;
     const token = ++run.current;
-    const others: SnapImage[] = [];
-    for (const v of views) { if (v.n === n) continue; const im = await loadView(v); if (im) others.push(im); }
-    if (token !== run.current) return; // その間に選び直された
-    const base = Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z), sc = props.room.scale.factor;
-    const all = [base, ...measureInOtherViews(others, a, b)];
-    setMulti({ n: all.length, lo: Math.min(...all) * sc, hi: Math.max(...all) * sc });
-    if (all.length < 2) return;
-    const f = median(all) / base;
-    const mx = (picks[0].x + picks[1].x) / 2, my = (picks[0].y + picks[1].y) / 2, mz = (picks[0].z + picks[1].z) / 2;
-    props.onPicks(picks.map((p) => ({ ...p, x: mx + (p.x - mx) * f, y: my + (p.y - my) * f, z: mz + (p.z - mz) * f })));
+    setRefiningState(true);
+    try {
+      const others: SnapImage[] = [];
+      for (const v of views) { if (v.n === n) continue; const im = await loadView(v); if (im) others.push(im); }
+      if (token !== run.current) return; // その間に選び直された
+      const sc = props.room.scale.factor;
+      const all = [base, ...measureInOtherViews(others, a, b)];
+      setMulti({ n: all.length, lo: Math.min(...all) * sc, hi: Math.max(...all) * sc });
+      if (all.length < 2) return;
+      const f = median(all) / base;
+      const mx = (picks[0].x + picks[1].x) / 2, my = (picks[0].y + picks[1].y) / 2, mz = (picks[0].z + picks[1].z) / 2;
+      props.onPicks(picks.map((p) => ({ ...p, x: mx + (p.x - mx) * f, y: my + (p.y - my) * f, z: mz + (p.z - mz) * f })));
+    } finally {
+      if (token === run.current) setRefiningState(false);
+    }
   };
   const cvRef = useRef<HTMLCanvasElement>(null);
   const view = views.find((x) => x.n === n);
@@ -92,7 +112,7 @@ export function PhotoMeasure(props: { room: Room; picks: Pick3[]; onPicks: (p: P
 
   useEffect(() => {
     let alive = true;
-    setImg(null); setXyz(null); setMiss(false); setLum(null); setSnapped([]); setMulti(null); run.current++;
+    setImg(null); setXyz(null); setMiss(false); setLum(null); setSnapped([]); setMulti(null); run.current++; setRefiningState(false);
     (async () => {
       const x = await db.get('blobs', `view:${props.room.id}:${n}:xyz`);
       if (!alive) return;
@@ -170,7 +190,7 @@ export function PhotoMeasure(props: { room: Room; picks: Pick3[]; onPicks: (p: P
     let next = props.picks.length >= 2 ? [pick] : [...props.picks, pick];
     let did = next.map(() => false);
     let snapRes: (Snapped | null)[] = [];
-    setMulti(null); run.current++;
+    setMulti(null); run.current++; setRefiningState(false);
     if (next.length === 2 && snapOn && lum && lum.length === view.w * view.h) {
       // 2 点がそろったら、それぞれを近くの端へ寄せる（どちらも、タップした位置から計算する）
       const im = { w: view.w, h: view.h, lum, xyz }, sc = props.room.scale.factor;
@@ -188,7 +208,7 @@ export function PhotoMeasure(props: { room: Room; picks: Pick3[]; onPicks: (p: P
     if (!last || !view || !xyz) return;
     const u = last.u + du, v = last.v + dv;
     const p = lookupXyz(xyz, view.w, view.h, u, v, props.room.scale.factor);
-    if (p) { run.current++; setMulti(null); props.onPicks([...props.picks.slice(0, -1), { ...p, u, v, n }]); setSnapped((s) => s.map((x, i) => (i === props.picks.length - 1 ? false : x))); }
+    if (p) { run.current++; setRefiningState(false); setMulti(null); props.onPicks([...props.picks.slice(0, -1), { ...p, u, v, n }]); setSnapped((s) => s.map((x, i) => (i === props.picks.length - 1 ? false : x))); }
   };
   return (
     <div class="photo-measure">
@@ -216,8 +236,8 @@ export function PhotoMeasure(props: { room: Room; picks: Pick3[]; onPicks: (p: P
       <p class="small">
         {props.picks.length === 0 ? '写真の上で、長さの分かる物の端を 2 か所タップします（例: 扉の左端と右端）。'
           : props.picks.length === 1 ? 'A を選びました。もう一方の端（B）をタップしてください。'
-            : <>復元での長さ: 約 <b>{fmtCm(pickDistance(props.picks[0], props.picks[1]))}</b>{multi && multi.n > 1 ? `（同じ場所が写った ${multi.n} 枚の写真で測った中央値。写真ごとの値は ${fmtCm(multi.lo)}〜${fmtCm(multi.hi)}）` : multi ? '（この写真だけで測った値。ほかの写真には同じ場所がはっきり写っていません）' : ''}</>}
-        {props.picks.length > 0 && <> <button class="link" onClick={() => { run.current++; setMulti(null); props.onPicks([]); }}>選び直す</button></>}
+            : <>復元での長さ: 約 <b>{fmtCm(pickDistance(props.picks[0], props.picks[1]))}</b>{refining ? '（ほかの写真でも確認しています…）' : multi && multi.n > 1 ? `（同じ場所が写った ${multi.n} 枚の写真で測った中央値。写真ごとの値は ${fmtCm(multi.lo)}〜${fmtCm(multi.hi)}）` : multi ? '（この写真だけで測った値。ほかの写真には同じ場所がはっきり写っていません）' : ''}</>}
+        {props.picks.length > 0 && <> <button class="link" onClick={() => { run.current++; setRefiningState(false); setMulti(null); props.onPicks([]); }}>選び直す</button></>}
       </p>
     </div>
   );

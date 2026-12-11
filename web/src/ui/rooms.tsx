@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Room } from '../core/types';
+import { analyzeImageQuality, detectMixedLenses, isValidHeifHeader, parseJpegExif, sortPhotosByExif, type PhotoExif } from '../core/exif';
 import { applyJobResult, floorArea, newRoomBase, setManualRect, surfacesUsable } from '../core/room';
 import { qualityReason, roomTolerance } from '../core/judge';
 import * as db from '../store/db';
@@ -7,7 +8,7 @@ import * as api from '../store/api';
 import { CmField, Empty, Notice, Page, TabBar, fmtDate, navigate, toast, useLive } from './common';
 import { Plan2D } from '../view/Plan2D';
 import { Scene3D } from '../view/Scene3D';
-import { useCloud, useSurfaces } from './cloud';
+import { useCloud, useMesh, useSurfaces } from './cloud';
 
 const NO_TARGETS = new Map<string, 'problem' | 'needs_check'>();
 const noop = () => {};
@@ -153,37 +154,43 @@ const GUIDE_STEPS: { where: string; how: string }[] = [
   { where: 'さらに右を向いて、角と右側の壁を撮ります。', how: 'これで、この角は 2 か所の立ち位置から撮れました。' },
 ];
 
-// ---- 写真の簡易チェック（明るさ・ぼけ）。重なりや撮影範囲は端末側では測れないので、案内文で補う。
-async function inspectPhoto(blob: Blob): Promise<string[]> {
+// ---- 写真の事前チェック（明るさ・640px 輪郭鮮鋭度でのぶれ・EXIF 読み取り・HEIC 判定）。
+async function inspectPhoto(file: File): Promise<{ warn: string[]; exif?: PhotoExif; unreadable: boolean }> {
+  let buf: ArrayBuffer;
   try {
-    const bmp = await createImageBitmap(blob);
-    const w = 160, h = Math.max(1, Math.round((bmp.height / bmp.width) * w));
+    buf = await file.arrayBuffer();
+  } catch {
+    return { warn: ['画像として開けない'], unreadable: true };
+  }
+  const exif = parseJpegExif(buf);
+  const heicHint = file.type === 'image/heic' || file.type === 'image/heif' || /\.(heic|heif)$/i.test(file.name);
+  try {
+    const bmp = await createImageBitmap(file);
+    const maxSide = 640;
+    const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+    const w = Math.max(1, Math.round(bmp.width * scale));
+    const h = Math.max(1, Math.round(bmp.height * scale));
     const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
     const ctx = cv.getContext('2d', { willReadFrequently: true })!;
     ctx.drawImage(bmp, 0, 0, w, h);
     const px = ctx.getImageData(0, 0, w, h).data;
-    const g = new Float32Array(w * h);
-    let sum = 0;
-    for (let i = 0; i < w * h; i++) { g[i] = 0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2]; sum += g[i]; }
-    const mean = sum / (w * h);
-    let lap = 0, n = 0;
-    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-      const i = y * w + x; const v2 = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - w] - g[i + w]; lap += v2 * v2; n++;
-    }
-    const warn: string[] = [];
-    if (mean < 45) warn.push('暗い');
-    if (mean > 235) warn.push('白とびしている');
-    if (lap / n < 12) warn.push('ぶれているか、模様の少ない面だけが写っている');
-    if (Math.min(bmp.width, bmp.height) < 480) warn.push('画像が小さい');
+    const warn = analyzeImageQuality(px, w, h, bmp.width, bmp.height);
     bmp.close();
-    return warn;
-  } catch { return ['画像として開けない']; }
+    return { warn, exif, unreadable: false };
+  } catch {
+    if (heicHint && isValidHeifHeader(buf)) {
+      return { warn: [], exif, unreadable: false };
+    }
+    return { warn: ['画像として開けない'], exif, unreadable: true };
+  }
 }
 
-function Thumb(props: { blob: Blob }) {
+function Thumb(props: { blob: Blob; name?: string }) {
   const [url, setUrl] = useState('');
-  useEffect(() => { const u = URL.createObjectURL(props.blob); setUrl(u); return () => URL.revokeObjectURL(u); }, [props.blob]);
-  return url ? <img src={url} alt="" loading="lazy" /> : null;
+  const [bad, setBad] = useState(false);
+  useEffect(() => { setBad(false); const u = URL.createObjectURL(props.blob); setUrl(u); return () => URL.revokeObjectURL(u); }, [props.blob]);
+  if (bad) return <span class="muted small">{props.name ? props.name.split('.').pop()?.toUpperCase() : 'IMG'}</span>;
+  return url ? <img src={url} alt="" loading="lazy" onError={() => setBad(true)} /> : null;
 }
 
 export function Capture(props: { roomId: string; query: URLSearchParams }) {
@@ -193,8 +200,8 @@ export function Capture(props: { roomId: string; query: URLSearchParams }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<{ message: string; files?: string[] } | null>(null);
   const [agree, setAgree] = useState(false);
-  const camRef = useRef<HTMLInputElement>(null), fileRef = useRef<HTMLInputElement>(null);
-  const [guide, setGuide] = useState<number | null>(null); // 案内つき撮影の、いまの手順（0 始まり）。null は案内なし
+  const camRef = useRef<HTMLInputElement>(null), fileRef = useRef<HTMLInputElement>(null), zipRef = useRef<HTMLInputElement>(null);
+  const [guide, setGuide] = useState<number | null>(() => (props.query.get('camera') === '1' ? 0 : null)); // 案内つき撮影の、いまの手順（0 始まり）。null は案内なし
   const guided = useRef(false);
   if (room === undefined || cap === undefined) return <Page title="写真の登録" back="/"><p class="muted">読み込み中…</p></Page>;
   if (!room) return <Page title="写真の登録" back="/"><Notice kind="error">この部屋は見つかりません。</Notice></Page>;
@@ -204,20 +211,37 @@ export function Capture(props: { roomId: string; query: URLSearchParams }) {
     setBusy(true);
     const photos = [...cap.photos];
     for (const f of Array.from(list)) {
-      if (!f.type.startsWith('image/')) continue;
-      photos.push({ id: db.uid(), name: f.name || 'photo.jpg', blob: f, warn: await inspectPhoto(f) });
+      const isImg = f.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name);
+      if (!isImg) continue;
+      const res = await inspectPhoto(f);
+      photos.push({ id: db.uid(), name: f.name || 'photo.jpg', blob: f, warn: res.warn, exif: res.exif, unreadable: res.unreadable });
     }
-    await db.put('captures', { ...cap, photos }); // 途中で閉じても残る
+    const ordered = sortPhotosByExif(photos);
+    await db.put('captures', { ...cap, photos: ordered }); // 途中で閉じても残る
     setBusy(false); reload();
     if (guided.current) { guided.current = false; setGuide((g) => (g == null ? g : g + 1)); }
   };
   const remove = async (id: string) => { await db.put('captures', { ...cap, photos: cap.photos.filter((p) => p.id !== id) }); reload(); };
   const min = h?.min_photos ?? 3, max = h?.max_photos ?? 40;
   const n = cap.photos.length;
+  const hasUnreadable = cap.photos.some((p) => p.unreadable || p.warn.includes('画像として開けない'));
+  const mixedLens = detectMixedLenses(cap.photos);
   const send = async () => {
     setErr(null); setBusy(true);
     try {
       const job = await api.createJob(cap.photos.map((p) => ({ name: p.name, blob: p.blob })));
+      await db.put('captures', { ...cap, jobId: job.id, jobStartedAt: db.now() });
+      navigate(`/rooms/${room.id}/job`);
+    } catch (e) {
+      const a = e as api.ApiError;
+      setErr({ message: a.message, files: a.files });
+    } finally { setBusy(false); }
+  };
+  const sendCaptureZip = async (file: File | undefined) => {
+    if (!file) return;
+    setErr(null); setBusy(true);
+    try {
+      const job = await api.createCaptureJob(file, file.name || 'capture.zip');
       await db.put('captures', { ...cap, jobId: job.id, jobStartedAt: db.now() });
       navigate(`/rooms/${room.id}/job`);
     } catch (e) {
@@ -273,16 +297,16 @@ export function Capture(props: { roomId: string; query: URLSearchParams }) {
         <button class={guide == null ? 'primary' : ''} onClick={() => camRef.current?.click()} disabled={busy || n >= max}>カメラで撮る</button>
         <button onClick={() => fileRef.current?.click()} disabled={busy || n >= max}>写真を選ぶ</button>
         <input ref={camRef} type="file" accept="image/*" capture="environment" hidden onChange={(e) => { addFiles((e.target as HTMLInputElement).files); (e.target as HTMLInputElement).value = ''; }} />
-        <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={(e) => { addFiles((e.target as HTMLInputElement).files); (e.target as HTMLInputElement).value = ''; }} />
+        <input ref={fileRef} type="file" accept="image/*,.heic,.heif" multiple hidden onChange={(e) => { addFiles((e.target as HTMLInputElement).files); (e.target as HTMLInputElement).value = ''; }} />
       </div>
-      <p class="muted small">「カメラで撮る」はスマホでカメラが開きます（PC ではファイル選択になります）。1 枚撮るごとに一覧へ追加されます。</p>
+      <p class="muted small">「カメラで撮る」はスマホでカメラが開きます（PC ではファイル選択になります）。1 枚撮るごとに一覧へ追加され、撮影日時順に自動整理されます。</p>
 
       <h2>登録した写真 <span class="count">{n} 枚</span></h2>
       {n === 0 ? <Empty title="まだ写真がありません" /> : (
         <ul class="thumbs">
           {cap.photos.map((p, i) => (
             <li class={p.warn.length ? 'warn' : ''}>
-              <Thumb blob={p.blob} />
+              <Thumb blob={p.blob} name={p.name} />
               <span class="thumb-no">{i + 1}</span>
               <button class="thumb-x" onClick={() => remove(p.id)} aria-label={`${i + 1} 枚目を外す`}>外す</button>
               {p.warn.length > 0 && <span class="thumb-warn">！{p.warn.join('・')}</span>}
@@ -291,11 +315,19 @@ export function Capture(props: { roomId: string; query: URLSearchParams }) {
         </ul>
       )}
       {n > 0 && n < 4 && <Notice kind="warn">{n < min ? `あと ${min - n} 枚以上必要です。` : ''}3 枚以下では形と大きさが崩れやすくなります（実測との比較で確認）。4 枚以上をおすすめします。</Notice>}
-      {n > 16 && n <= max && <Notice kind="warn">{n} 枚あります。17 枚以上は、撮った順に {Math.max(2, Math.ceil((n - 3) / 10))} つの範囲に分けて復元し、あとでつなぎます（目安: 1 範囲 約 8 分、合計 約 {Math.max(2, Math.ceil((n - 3) / 10)) * 8} 分）。<b>写真が撮った順に並んでいること</b>、隣り合う写真が大きく重なっていることが前提です。処理中は PC が重くなります。</Notice>}
+      {n > 16 && n <= max && <Notice kind="warn">{n} 枚あります。17 枚以上は、撮った順に {Math.max(2, Math.ceil((n - 3) / 10))} つの範囲に分けて復元し、あとでつなぎます（目安: 1 範囲 約 8 分、合計 約 {Math.max(2, Math.ceil((n - 3) / 10)) * 8} 分）。隣り合う写真が大きく重なっていることが前提です。処理中は PC が重くなります。</Notice>}
       {n > max && <Notice kind="error">一度に処理できるのは {max} 枚までです。似た写真を外してください。</Notice>}
-      {cap.photos.some((p) => p.warn.length) && <Notice kind="warn">「！」の付いた写真は、外すか撮り直すと結果が良くなる可能性があります（そのまま使うこともできます）。</Notice>}
+      {hasUnreadable && <Notice kind="error">画像として開けないファイルが含まれています。「！」の付いた壊れたファイルを外してから送信してください。</Notice>}
+      {mixedLens?.mixed && <Notice kind="warn">焦点距離の異なる写真が混ざっています（{mixedLens.minMm.toFixed(1)}mm〜{mixedLens.maxMm.toFixed(1)}mm、比 {mixedLens.ratio.toFixed(2)} 倍）。超広角（0.5×）と標準（1×）やズームを混ぜると形と大きさが大きく崩れるため、同じ倍率の写真だけにしてください。</Notice>}
+      {cap.photos.some((p) => p.warn.length) && !hasUnreadable && <Notice kind="warn">「！」の付いた写真は、外すか撮り直すと結果が良くなる可能性があります（そのまま使うこともできます）。</Notice>}
 
       <h2>立体にする</h2>
+      {h && (
+        <p class="small">
+          <span class="tag">{h.gpu_enabled ? `⚡ Colab GPU 有効・最大 ${max} 枚` : `💻 ローカル CPU・最大 ${max} 枚`}</span>{' '}
+          <a href="#/settings">{h.gpu_enabled ? '設定を変更' : 'Colab GPU を使う'}</a>
+        </p>
+      )}
       {hErr && <Notice kind="error">{hErr}</Notice>}
       {h && !h.recon_available && <Notice kind="error">このサーバーでは写真からの復元を実行できません。{h.recon_unavailable_reason}</Notice>}
       {h && (
@@ -305,10 +337,22 @@ export function Capture(props: { roomId: string; query: URLSearchParams }) {
         </label>
       )}
       {err && <Notice kind="error">{err.message}{err.files && <ul>{err.files.map((f) => <li>{f}</li>)}</ul>}</Notice>}
-      <button class="primary block" disabled={busy || !agree || n < min || n > max || !h?.recon_available} onClick={send}>
+      <button class="primary block" disabled={busy || !agree || n < min || n > max || hasUnreadable || !h?.recon_available} onClick={send}>
         {busy ? '送信中…' : `${n} 枚の写真から部屋を立体にする`}
       </button>
-      <p class="muted small">このPCでの実測では、4 枚で約 3 分、13 枚で約 8 分かかりました（GPU なし）。17 枚以上は範囲に分けるので、10 枚増えるごとに約 8 分増えます。待っている間も他の画面を使えます。</p>
+      <section class="panel-card">
+        <h3>ARCore 撮影アプリのデータ（.zip）から作成</h3>
+        <p class="small muted">Android の RoomFit 撮影アプリで記録したフォルダを zip にしたファイルから、カメラ姿勢を使って実寸で立体にします。</p>
+        <input ref={zipRef} type="file" accept=".zip,application/zip" hidden onChange={(e) => { void sendCaptureZip((e.target as HTMLInputElement).files?.[0]); (e.target as HTMLInputElement).value = ''; }} />
+        <button disabled={busy || !agree || !h?.recon_available} onClick={() => zipRef.current?.click()}>
+          {busy ? '送信中…' : 'ARCore 記録（.zip）を選んで立体にする'}
+        </button>
+      </section>
+      <p class="muted small">
+        {h?.gpu_enabled
+          ? `Colab GPU モードでは最大 ${max} 枚まで対応し、高精度な 1.5cm 3D メッシュ（mesh.glb）を生成します。待っている間も他の画面を使えます。`
+          : 'このPCでの実測では、4 枚で約 3 分、13 枚で約 8 分かかりました（GPU なし）。17 枚以上は範囲に分けるので、10 枚増えるごとに約 8 分増えます。待っている間も他の画面を使えます。'}
+      </p>
     </Page>
   );
 }
@@ -344,8 +388,17 @@ export function JobView(props: { roomId: string }) {
         if (j.state === 'done' && !importing.current) {
           importing.current = true;
           const [jr, cloud] = await Promise.all([api.getJobRoom(j.id), api.getJobCloud(j.id)]);
-          const updated = applyJobResult(room, j.id, jr, db.uid);
+          let updated = applyJobResult(room, j.id, jr, db.uid);
           await db.put('blobs', { id: `cloud:${room.id}`, blob: cloud });
+          if (jr.has_mesh) {
+            const mesh = await api.fetchMesh(j.id).catch(() => null);
+            if (mesh) {
+              await db.putMesh(room.id, mesh);
+              updated = { ...updated, hasMesh: true };
+            } else {
+              updated = { ...updated, hasMesh: false };
+            }
+          }
           for (const v of jr.views ?? []) { // 写真の上で測るためのデータ
             await db.put('blobs', { id: `view:${room.id}:${v.n}:jpg`, blob: await api.getJobViewImage(j.id, v.n) });
             await db.put('blobs', { id: `view:${room.id}:${v.n}:xyz`, blob: await api.getJobViewXyz(j.id, v.n) });
@@ -388,13 +441,17 @@ export function JobView(props: { roomId: string }) {
       {job && (job.state === 'queued' || job.state === 'running') && (
         <>
           {job.state === 'queued' && <Notice>順番を待っています{job.queue_ahead ? `（前に ${job.queue_ahead} 件）` : ''}。</Notice>}
-          <ol class="stages">
-            {order.map((s, i) => (
-              <li class={i < cur ? 'done' : i === cur ? 'now' : ''}>
-                <span class="stage-mark" aria-hidden="true">{i < cur ? '✓' : i === cur ? '●' : '○'}</span>{STAGE_LABEL[s]}{s === 'inferring' && i === cur && job.chunks && job.chunk ? `（${job.chunks} 範囲中 ${job.chunk} 番目）` : ''}{i === cur && <span class="spinner" aria-label="処理中" />}
-              </li>
-            ))}
-          </ol>
+          {job.stage && cur < 0 ? (
+            <p class="panel-card"><span class="stage-mark" aria-hidden="true">●</span> {STAGE_LABEL[job.stage] ?? job.stage} <span class="spinner" aria-label="処理中" /></p>
+          ) : (
+            <ol class="stages">
+              {order.map((s, i) => (
+                <li class={i < cur ? 'done' : i === cur ? 'now' : ''}>
+                  <span class="stage-mark" aria-hidden="true">{i < cur ? '✓' : i === cur ? '●' : '○'}</span>{STAGE_LABEL[s]}{s === 'inferring' && i === cur && job.chunks && job.chunk ? `（${job.chunks} 範囲中 ${job.chunk} 番目）` : ''}{i === cur && <span class="spinner" aria-label="処理中" />}
+                </li>
+              ))}
+            </ol>
+          )}
           <p class="muted">写真 {job.n_photos} 枚 ・ 開始から {Math.floor(elapsed / 60)} 分 {elapsed % 60} 秒。残り時間は正確に分からないため表示していません。</p>
           <p class="muted small">この画面を閉じても処理は続きます。ホームの部屋一覧から戻れます。</p>
           <button onClick={async () => { await api.cancelJob(job.id).catch(() => {}); }}>処理を中止する</button>
@@ -423,10 +480,18 @@ export function RoomHub(props: { roomId: string }) {
   const { data: layouts } = useLive(() => db.layoutsOf(props.roomId), [props.roomId]);
   const { data: cap } = useLive(async () => (await db.get('captures', props.roomId)) ?? null, [props.roomId]);
   const [view, setView] = useState<'2d' | '3d'>('2d');
-  const [look, setLook] = useState<'photo' | 'points'>('photo');
+  const [look, setLook] = useState<'mesh' | 'photo' | 'points' | null>(null);
   const surfaces = useSurfaces(room ?? undefined, view === '3d');
-  const photoLook = !!surfaces && look === 'photo';
-  const cloud = useCloud(props.roomId, view === '3d' && !!room?.hasPointCloud && !photoLook);
+  const defaultLook: 'mesh' | 'photo' | 'points' = room?.hasMesh ? 'mesh' : surfaces ? 'photo' : 'points';
+  const rawLook = look ?? defaultLook;
+  const activeLook: 'mesh' | 'photo' | 'points' =
+    rawLook === 'mesh' && !room?.hasMesh ? (surfaces ? 'photo' : 'points')
+      : rawLook === 'photo' && !surfaces ? (room?.hasMesh ? 'mesh' : 'points')
+        : rawLook;
+  const meshLook = !!room?.hasMesh && activeLook === 'mesh';
+  const photoLook = !!surfaces && activeLook === 'photo';
+  const meshGlb = useMesh(props.roomId, view === '3d' && meshLook);
+  const cloud = useCloud(props.roomId, view === '3d' && !!room?.hasPointCloud && !photoLook && !meshLook);
   if (room === undefined) return <Page title="部屋" back="/"><p class="muted">読み込み中…</p></Page>;
   if (!room) return <Page title="部屋" back="/"><Notice kind="error">この部屋は見つかりません。</Notice></Page>;
   if (!room.outline.length) { navigate(`/rooms/${room.id}/capture`); return null; }
@@ -451,19 +516,26 @@ export function RoomHub(props: { roomId: string }) {
       <div class={view === '3d' ? 'hub-plan tall' : 'hub-plan'}>
         {view === '2d'
           ? <Plan2D room={room} showLengths />
-          : <Scene3D room={room} items={[]} selectedId={null} issue={null} issueTargets={NO_TARGETS} cloud={photoLook ? null : cloud?.pos} cloudColors={photoLook ? null : cloud?.col} showCloud={room.hasPointCloud && !photoLook} surfaces={photoLook ? surfaces : null} onSelect={noop} onMove={noop} />}
+          : <Scene3D room={room} items={[]} selectedId={null} issue={null} issueTargets={NO_TARGETS} meshGlb={meshLook ? meshGlb : null} showMesh={meshLook} cloud={photoLook || meshLook ? null : cloud?.pos} cloudColors={photoLook || meshLook ? null : cloud?.col} showCloud={room.hasPointCloud && !photoLook && !meshLook} surfaces={photoLook ? surfaces : null} onSelect={noop} onMove={noop} />}
       </div>
-      {view === '3d' && !surfaces && room.surfaces && surfacesUsable(room) && <p class="muted small">壁と床の写真を読み込んでいます…（数秒かかります）</p>}
-      {view === '3d' && surfaces && (
+      {view === '3d' && meshLook && !meshGlb && <p class="muted small">3D メッシュを読み込んでいます…</p>}
+      {view === '3d' && !meshLook && !surfaces && room.surfaces && surfacesUsable(room) && <p class="muted small">壁と床の写真を読み込んでいます…（数秒かかります）</p>}
+      {view === '3d' && (room.hasMesh || surfaces) && (
         <div class="seg hub-seg small-seg">
-          <button class={look === 'photo' ? 'on' : ''} aria-pressed={look === 'photo'} onClick={() => setLook('photo')}>写真で表示</button>
-          <button class={look === 'points' ? 'on' : ''} aria-pressed={look === 'points'} onClick={() => setLook('points')}>復元した点で表示</button>
+          {room.hasMesh && <button class={activeLook === 'mesh' ? 'on' : ''} aria-pressed={activeLook === 'mesh'} onClick={() => setLook('mesh')}>3Dメッシュ</button>}
+          {surfaces && <button class={activeLook === 'photo' ? 'on' : ''} aria-pressed={activeLook === 'photo'} onClick={() => setLook('photo')}>写真壁</button>}
+          {room.hasPointCloud && <button class={activeLook === 'points' ? 'on' : ''} aria-pressed={activeLook === 'points'} onClick={() => setLook('points')}>点群</button>}
         </div>
       )}
-      {view === '3d' && <p class="muted small">ドラッグで回転、ホイール・ピンチで拡大縮小。{photoLook
-        ? '壁と床に、撮った写真をそのまま貼っています（見た目のため。寸法は復元した形のまま）。灰色の所は、どの写真にも写っていない場所です。'
-        : room.hasPointCloud ? '色のついた点は、写真から復元した 3D の点です。点が無い所は、どの写真にも写っていない場所です。' : 'この部屋は寸法入力で作ったため、写真から復元した点はありません。'}</p>}
-      <p class="muted small">約 {floorArea(room).toFixed(1)}㎡ ・ 天井高 {room.ceiling.height ? `${Math.round(room.ceiling.height * 100)}cm${room.ceiling.status === 'observed' ? '（自動・未確認）' : ''}` : '未確認'} ・ {room.source === 'photo' ? `写真 ${room.job?.nPhotos ?? '?'} 枚から作成` : '寸法入力で作成'}</p>
+      {view === '3d' && <p class="muted small">ドラッグで回転、ホイール・ピンチで拡大縮小。{meshLook
+        ? 'Colab GPU で生成した 3D メッシュ（1.5cm TSDF）を表示しています。寸法と判定には復元した部屋の形を使います。'
+        : photoLook
+          ? '壁と床に、撮った写真をそのまま貼っています（見た目のため。寸法は復元した形のまま）。灰色の所は、どの写真にも写っていない場所です。'
+          : room.hasPointCloud ? '色のついた点は、写真から復元した 3D の点です。点が無い所は、どの写真にも写っていない場所です。' : 'この部屋は寸法入力で作ったため、写真から復元した点はありません。'}</p>}
+      <p class="muted small">
+        約 {floorArea(room).toFixed(1)}㎡ ・ 天井高 {room.ceiling.height ? `${Math.round(room.ceiling.height * 100)}cm${room.ceiling.status === 'observed' ? '（自動・未確認）' : ''}` : '未確認'} ・ {room.source === 'photo' ? `写真 ${room.job?.nPhotos ?? '?'} 枚から作成` : '寸法入力で作成'}
+        {(room.gpuBackend || room.pipelineMode) && <> ・ ⚡ {[room.gpuBackend, room.pipelineMode].filter(Boolean).join(' / ')}</>}
+      </p>
       {cap && (cap.jobId
         ? <Notice>撮り直した写真から、形を作り直しています。<a href={`#/rooms/${room.id}/job`}>進み具合を見る</a></Notice>
         : <Notice>撮り直しの途中です（写真 {cap.photos.length} 枚）。<a href={`#/rooms/${room.id}/capture`}>写真の登録を続ける</a>　<button class="link" onClick={() => db.del('captures', room.id)}>撮り直しをやめる</button></Notice>)}

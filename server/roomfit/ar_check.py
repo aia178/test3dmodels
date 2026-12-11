@@ -44,18 +44,45 @@ def _rot_deg(R: np.ndarray) -> float:
     return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1))))
 
 
-def compare_pair(c2w_a: np.ndarray, c2w_b: np.ndarray, K: np.ndarray, pts_a: np.ndarray, pts_b: np.ndarray) -> dict:
+def _read_gray(path: Path) -> np.ndarray | None:
+    """Windows の非 ASCII パスでも安全にグレースケール画像を読み込む。"""
+    import cv2
+
+    try:
+        buf = np.fromfile(str(path), dtype=np.uint8)
+        if buf.size == 0:
+            return None
+        return cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE)
+    except OSError:
+        return None
+
+
+def compare_pair(c2w_a: np.ndarray, c2w_b: np.ndarray, K: np.ndarray, pts_a: np.ndarray, pts_b: np.ndarray,
+                 K_b: np.ndarray | None = None) -> dict:
     """写真 a, b の対応点（元の画素、N×2）と AR の姿勢（カメラ→世界、OpenCV の向き）を比べる。"""
     import cv2
 
     if len(pts_a) < MIN_INLIERS:
         return {"status": "few_matches", "matches": len(pts_a)}
+    Kb = K if K_b is None else K_b
     n1 = cv2.undistortPoints(pts_a.reshape(-1, 1, 2).astype(np.float64), K, None).reshape(-1, 2)
-    n2 = cv2.undistortPoints(pts_b.reshape(-1, 1, 2).astype(np.float64), K, None).reshape(-1, 2)
-    E, inl = cv2.findEssentialMat(n1, n2, np.eye(3), cv2.RANSAC, 0.999, 1.0 / K[0, 0])
-    if E is None or E.shape != (3, 3):
+    n2 = cv2.undistortPoints(pts_b.reshape(-1, 1, 2).astype(np.float64), Kb, None).reshape(-1, 2)
+    f_mean = float(0.25 * (K[0, 0] + K[1, 1] + Kb[0, 0] + Kb[1, 1]))
+    method = getattr(cv2, "USAC_MAGSAC", cv2.RANSAC)
+    try:
+        E, inl = cv2.findEssentialMat(n1, n2, np.eye(3), method, 0.999, 1.0 / max(f_mean, 1.0))
+    except cv2.error:
+        E, inl = cv2.findEssentialMat(n1, n2, np.eye(3), cv2.RANSAC, 0.999, 1.0 / max(f_mean, 1.0))
+    if E is None or E.ndim != 2 or E.shape[1] != 3 or E.shape[0] < 3 or E.shape[0] % 3 != 0 or inl is None:
         return {"status": "no_E", "matches": len(pts_a)}
-    nin, R, t, _ = cv2.recoverPose(E, n1, n2, np.eye(3), mask=inl.copy())
+    # 平面が多い室内では findEssentialMat が複数解 (6×3, 9×3) を返すことがあるため、各 3×3 ブロックを評価して最良解を選ぶ
+    best = None
+    for off in range(0, E.shape[0], 3):
+        Ek = E[off:off + 3, :]
+        nin_k, R_k, t_k, pose_mask_k = cv2.recoverPose(Ek, n1, n2, np.eye(3), mask=inl.copy())
+        if best is None or nin_k > best[0]:
+            best = (int(nin_k), R_k, t_k, pose_mask_k)
+    nin, R, t, pose_mask = best
     if nin < MIN_INLIERS:
         return {"status": "few_inliers", "matches": len(pts_a), "inliers": int(nin)}
     # AR の相対姿勢（カメラ a の座標 → カメラ b の座標）
@@ -63,9 +90,16 @@ def compare_pair(c2w_a: np.ndarray, c2w_b: np.ndarray, K: np.ndarray, pts_a: np.
     R_ar = Rb.T @ Ra
     t_ar = Rb.T @ (ca - cb)
     base = float(np.linalg.norm(ca - cb))
-    # 回転を除いたときの画素の動き（視差）。小さいと動いた方向は写真から決まらない
-    h1 = np.c_[n1, np.ones(len(n1))] @ R_ar.T
-    parallax = float(np.median(np.linalg.norm(h1[:, :2] / h1[:, 2:3] - n2, axis=1)) * K[0, 0])
+    # 回転を除いたときの画素の動き（視差）は、外れ値を除いた recoverPose の内点だけで計算する
+    ok_inl = (pose_mask.ravel() > 0) if pose_mask is not None else (inl.ravel() > 0)
+    if not ok_inl.any():
+        ok_inl = np.ones(len(n1), dtype=bool)
+    h1 = np.c_[n1[ok_inl], np.ones(int(ok_inl.sum()))] @ R_ar.T
+    z_ok = h1[:, 2] > 1e-6
+    if not z_ok.any():
+        parallax = 0.0
+    else:
+        parallax = float(np.median(np.linalg.norm(h1[z_ok, :2] / h1[z_ok, 2:3] - n2[ok_inl][z_ok], axis=1)) * f_mean)
     out = {"status": "ok", "matches": len(pts_a), "inliers": int(nin), "rot_err_deg": round(_rot_deg(R.T @ R_ar), 2),
            "base_m": round(base, 3), "parallax_px": round(parallax, 1)}
     if base > MIN_BASE_M and parallax > MIN_PARALLAX_PX:
@@ -82,7 +116,7 @@ def measure_pairs(frames: list[dict]) -> list[dict]:
     matcher = cv2.BFMatcher(cv2.NORM_L2)
     feats = []
     for f in frames:
-        im = cv2.imread(str(f["jpg"]), cv2.IMREAD_GRAYSCALE) if f.get("jpg") else None
+        im = _read_gray(f["jpg"]) if f.get("jpg") else None
         if im is None:                                   # 写真が無い・壊れている（転送で 0 バイトになったものがあった）
             feats.append(None)
             continue
@@ -102,7 +136,12 @@ def measure_pairs(frames: list[dict]) -> list[dict]:
             else:
                 m = matcher.knnMatch(feats[i][1], feats[j][1], k=2)
                 good = [x[0] for x in m if len(x) == 2 and x[0].distance < 0.75 * x[1].distance]
-                r.update(compare_pair(a["c2w"], b["c2w"], a["K"], feats[i][0][[g.queryIdx for g in good]], feats[j][0][[g.trainIdx for g in good]]))
+                r.update(compare_pair(
+                    a["c2w"], b["c2w"], a["K"],
+                    feats[i][0][[g.queryIdx for g in good]],
+                    feats[j][0][[g.trainIdx for g in good]],
+                    K_b=b["K"],
+                ))
             rows.append(r)
     return rows
 

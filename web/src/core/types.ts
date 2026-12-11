@@ -60,6 +60,10 @@ export interface Measurement {
   measuredM: number;
   /** calibration: 縮尺合わせに使った / validation: 精度の確認用（縮尺合わせには使っていない） */
   role: 'calibration' | 'validation';
+  /** 縮尺合わせで部屋に掛けた倍率（削除時に元へ戻すために保持） */
+  appliedFactor?: number;
+  /** 縮尺合わせを行う前の scale.status（削除時に元へ戻すために保持） */
+  prevScaleStatus?: Room['scale']['status'];
   at: string;
   condition?: string;
 }
@@ -80,6 +84,8 @@ export interface Room {
   measurements: Measurement[];
   /** model_estimate: 復元モデルの推定のまま / calibrated: 実測1か所で合わせた / marker: 写真に写した印刷マーカーで合わせた / manual: 寸法入力 */
   scale: { factor: number; status: 'model_estimate' | 'calibrated' | 'marker' | 'manual' };
+  /** サーバーが返した大きさの根拠（ar_pose / ar_pose_weak / model 等） */
+  scaleSource?: string;
   /** 形・縮尺が変わるたびに増やす。判定結果はこの版に結び付く。 */
   geometryVersion: number;
   job?: { id: string; model: string; nPhotos: number };
@@ -90,11 +96,17 @@ export interface Room {
   /** 写真の上で位置を選ぶためのデータがある写真（モデルが見た大きさ） */
   views?: { n: number; w: number; h: number }[];
   hasPointCloud: boolean;
+  /** 1.5cm TSDF 等で生成した 3D メッシュ（mesh.glb）を端末内に保持しているか */
+  hasMesh?: boolean;
+  /** 復元のパイプライン種別（例: hybrid-ba-tsdf / mapanything-gpu 等） */
+  pipelineMode?: string;
+  /** 復元を実行した GPU バックエンド名（例: NVIDIA L4 / Tesla T4 等） */
+  gpuBackend?: string;
   /**
    * 壁と床に元の写真を貼った画像（見た目のため。寸法には使わない）。画像そのものは blobs の `surface:<部屋>:<file>`。
-   * refOutline は画像を作ったときの輪郭（縮尺合わせのたびに一緒に伸縮する）。今の輪郭と食い違ったら（形を手で直したら）表示しない。
+   * refOutline / refCeiling は画像を作ったときの輪郭と天井高（縮尺合わせのたびに一緒に伸縮する）。今の形と食い違ったら表示しない。
    */
-  surfaces?: { walls: { edge: number; file: string }[]; floor?: { file: string; bbox: [number, number, number, number] }; refOutline: Vec2[] };
+  surfaces?: { walls: { edge: number; file: string }[]; floor?: { file: string; bbox: [number, number, number, number] }; refOutline: Vec2[]; refCeiling?: number };
   history: { at: string; action: string }[];
 }
 

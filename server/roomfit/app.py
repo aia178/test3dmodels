@@ -19,8 +19,27 @@ from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
+from pydantic import BaseModel
 
 from .jobs import PIPELINE_VERSION, JobStore
+from .remote_gpu import (
+    REMOTE_MAX_PHOTOS,
+    RemoteGpuError,
+    clear_gpu_config,
+    gpu_url_origin,
+    load_gpu_config,
+    mask_gpu_config,
+    probe_remote_gpu,
+    save_gpu_config,
+    validate_gpu_url,
+)
+
+try:
+    from pillow_heif import register_heif_opener
+
+    register_heif_opener()
+except ImportError:
+    pass
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = Path(os.environ.get("ROOMFIT_DATA_DIR", ROOT / "data"))
@@ -33,13 +52,21 @@ app = FastAPI(title="RoomFit", docs_url="/api/docs", openapi_url="/api/openapi.j
 store = JobStore(DATA_DIR)
 
 
+class GpuConfigRequest(BaseModel):
+    url: str = ""
+    token: str | None = None
+    mode: str = "auto"
+    enabled: bool = True
+    fallback_to_cpu: bool = True
+
+
 def _owner(x_owner: str | None) -> str:
     if not x_owner or not (16 <= len(x_owner) <= 80):
         raise HTTPException(401, "この端末の識別情報がありません。ページを読み込み直してください。")
     return x_owner
 
 
-def _recon_available() -> tuple[bool, str | None]:
+def _local_recon_available() -> tuple[bool, str | None]:
     try:
         import importlib.util
         if importlib.util.find_spec("torch") is None or importlib.util.find_spec("mapanything") is None:
@@ -49,20 +76,93 @@ def _recon_available() -> tuple[bool, str | None]:
         return False, str(e)
 
 
+def _recon_available() -> tuple[bool, str | None]:
+    if load_gpu_config(DATA_DIR).get("enabled"):
+        return True, None
+    return _local_recon_available()
+
+
 @app.get("/api/health")
 def health():
+    cfg = load_gpu_config(DATA_DIR)
+    gpu_enabled = bool(cfg.get("enabled"))
+    gpu_configured = bool(cfg.get("url") and cfg.get("token"))
     ok, why = _recon_available()
+    max_photos = REMOTE_MAX_PHOTOS if gpu_enabled else MAX_PHOTOS
+    photo_dest = (
+        "設定されたリモート GPU サーバー（Google Colab 等）へ送信して復元処理を行います。"
+        if gpu_enabled
+        else "このサーバー（RoomFit を動かしているPC）内だけで処理・保存します。外部のサービスへは送信しません。"
+    )
     return {
         "ok": True,
         "recon_available": ok,
         "recon_unavailable_reason": why,
         "pipeline": PIPELINE_VERSION,
         "min_photos": MIN_PHOTOS,
-        "max_photos": MAX_PHOTOS,
+        "max_photos": max_photos,
+        "gpu_configured": gpu_configured,
+        "gpu_enabled": gpu_enabled,
+        "gpu_url": gpu_url_origin(cfg.get("url", "")),
         "products": {"rakuten": bool(os.environ.get("RAKUTEN_APP_ID"))},
-        # 写真の送信先の説明に使う。外部の AI サービスへは送らない構成。
-        "photo_destination": "このサーバー（RoomFit を動かしているPC）内だけで処理・保存します。外部のサービスへは送信しません。",
+        "photo_destination": photo_dest,
     }
+
+
+@app.get("/api/gpu")
+def get_gpu():
+    return mask_gpu_config(load_gpu_config(DATA_DIR))
+
+
+@app.post("/api/gpu")
+def set_gpu(body: GpuConfigRequest, x_owner: str | None = Header(default=None)):
+    _owner(x_owner)
+    cur = load_gpu_config(DATA_DIR)
+    raw_url = (body.url or "").strip()
+    if not raw_url and not body.enabled:
+        saved = save_gpu_config(
+            DATA_DIR,
+            {
+                "url": "",
+                "token": "",
+                "mode": body.mode,
+                "enabled": False,
+                "fallback_to_cpu": body.fallback_to_cpu,
+            },
+        )
+        return {"ok": True, "config": mask_gpu_config(saved), "health": None}
+    try:
+        norm_url = validate_gpu_url(raw_url)
+    except RemoteGpuError as e:
+        raise HTTPException(400, e.message)
+    tok = (body.token or "").strip()
+    if not tok and norm_url == cur.get("url"):
+        tok = cur.get("token", "")
+    candidate = {
+        "url": norm_url,
+        "token": tok,
+        "mode": body.mode,
+        "enabled": bool(body.enabled),
+        "fallback_to_cpu": bool(body.fallback_to_cpu),
+    }
+    probe = None
+    if body.enabled:
+        probe = probe_remote_gpu(candidate)
+        if not probe.get("ok"):
+            # 502 は Web UI の api.ts がローカルサーバー未起動と誤認するため、422 で具体的な接続エラーを返す
+            raise HTTPException(422, probe.get("error") or "Colab GPU に接続できませんでした。")
+    try:
+        saved = save_gpu_config(DATA_DIR, candidate)
+    except RemoteGpuError as e:
+        raise HTTPException(400, e.message)
+    return {"ok": True, "config": mask_gpu_config(saved), "health": probe}
+
+
+@app.delete("/api/gpu")
+def delete_gpu(x_owner: str | None = Header(default=None)):
+    _owner(x_owner)
+    saved = clear_gpu_config(DATA_DIR)
+    return {"ok": True, "config": mask_gpu_config(saved)}
 
 
 @app.post("/api/jobs")
@@ -71,8 +171,11 @@ async def create_job(photos: list[UploadFile] = File(...), x_owner: str | None =
     ok, why = _recon_available()
     if not ok:
         raise HTTPException(503, why)
-    if not (MIN_PHOTOS <= len(photos) <= MAX_PHOTOS):
-        raise HTTPException(400, f"写真は {MIN_PHOTOS}〜{MAX_PHOTOS} 枚で送ってください（現在 {len(photos)} 枚）。")
+    cfg = load_gpu_config(DATA_DIR)
+    gpu_enabled = bool(cfg.get("enabled"))
+    max_photos = REMOTE_MAX_PHOTOS if gpu_enabled else MAX_PHOTOS
+    if not (MIN_PHOTOS <= len(photos) <= max_photos):
+        raise HTTPException(400, f"写真は {MIN_PHOTOS}〜{max_photos} 枚で送ってください（現在 {len(photos)} 枚）。")
     files, broken = [], []
     for up in photos:
         data = await up.read()
@@ -94,7 +197,8 @@ async def create_job(photos: list[UploadFile] = File(...), x_owner: str | None =
         files.append((name, data))
     if broken:
         raise HTTPException(400, {"message": "使えない写真があります。外してからもう一度お試しください。", "files": broken})
-    job_id, reused = store.create(owner, files)
+    backend_tag = f"gpu:{cfg.get('mode', 'auto')}" if gpu_enabled else "cpu"
+    job_id, reused = store.create(owner, files, backend_tag=backend_tag)
     return {"id": job_id, "reused": reused}
 
 
@@ -116,7 +220,9 @@ async def create_capture_job(capture: UploadFile = File(...), x_owner: str | Non
     n_frames = sum(1 for n in names if n.endswith(".json") and n[:3].isdigit() and n.replace(".json", ".jpg") in names)
     if n_frames < MIN_PHOTOS:
         raise HTTPException(400, f"写真のある場面が {MIN_PHOTOS} 枚以上必要です（現在 {n_frames} 枚）。")
-    job_id, reused = store.create(owner, [("capture.zip", data)])
+    cfg = load_gpu_config(DATA_DIR)
+    backend_tag = f"gpu:{cfg.get('mode', 'auto')}" if cfg.get("enabled") else "cpu"
+    job_id, reused = store.create(owner, [("capture.zip", data)], backend_tag=backend_tag)
     return {"id": job_id, "reused": reused, "frames": n_frames}
 
 
@@ -178,6 +284,12 @@ def job_room(job_id: str, x_owner: str | None = Header(default=None)):
 @app.get("/api/jobs/{job_id}/cloud.bin")
 def job_cloud(job_id: str, x_owner: str | None = Header(default=None)):
     return FileResponse(_result_file(_owner(x_owner), job_id, "cloud.bin"), media_type="application/octet-stream")
+
+
+@app.get("/api/jobs/{job_id}/mesh.glb")
+def job_mesh(job_id: str, x_owner: str | None = Header(default=None)):
+    """リモート GPU 等で作られた 3D メッシュ（binary glTF 2.0）。無ければ 404。"""
+    return FileResponse(_result_file(_owner(x_owner), job_id, "mesh.glb"), media_type="model/gltf-binary")
 
 
 @app.get("/api/jobs/{job_id}/views/{name}")

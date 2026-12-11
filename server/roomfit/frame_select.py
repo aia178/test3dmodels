@@ -73,7 +73,9 @@ def fit_count(M: np.ndarray, n: int) -> tuple[list[int], float]:
         if not gaps:
             break
         _, i = min(gaps)
-        s.insert(i + 1, (s[i] + s[i + 1]) // 2)
+        a, b = s[i], s[i + 1]
+        mid = max(range(a + 1, b), key=lambda k: min(float(M[a, k]), float(M[k, b])))
+        s.insert(i + 1, mid)
     return s, best[1]
 
 

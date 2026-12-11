@@ -154,3 +154,32 @@ def test_capture_upload_runs_and_rejects_bad_archives(client):
     assert too_few.status_code == 400
     broken = c.post("/api/jobs/capture", files={"capture": ("rec.zip", b"not a zip", "application/zip")}, headers={"X-Owner": OWNER_A})
     assert broken.status_code == 400
+
+
+def test_exif_datetime_sorts_scrambled_photo_uploads(tmp_path):
+    """EXIF の DateTimeOriginal がバラバラの順で渡されても、撮影時刻順へ並べ替えられること。"""
+    from roomfit.jobs import sort_uploaded_files
+    from roomfit.reconstruct import sort_paths_by_exif
+
+    def _jpg_with_dt(dt_str: str, color):
+        im = Image.new("RGB", (64, 48), color)
+        exif = im.getexif()
+        exif[306] = dt_str
+        b = io.BytesIO()
+        im.save(b, "JPEG", exif=exif.tobytes())
+        return b.getvalue()
+
+    files = [
+        ("c.jpg", _jpg_with_dt("2026:10:21 10:00:30", (30, 30, 30))),
+        ("a.jpg", _jpg_with_dt("2026:10:21 10:00:10", (10, 10, 10))),
+        ("b.jpg", _jpg_with_dt("2026:10:21 10:00:20", (20, 20, 20))),
+    ]
+    ordered = sort_uploaded_files(files)
+    assert [name for name, _ in ordered] == ["a.jpg", "b.jpg", "c.jpg"]
+
+    paths = []
+    for name, data in files:
+        p = tmp_path / name
+        p.write_bytes(data)
+        paths.append(p)
+    assert [p.name for p in sort_paths_by_exif(paths)] == ["a.jpg", "b.jpg", "c.jpg"]

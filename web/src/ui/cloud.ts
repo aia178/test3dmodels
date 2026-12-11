@@ -23,6 +23,19 @@ export function useCloud(roomId: string, enabled: boolean): Cloud | null {
   return cloud;
 }
 
+/** 復元した 3D メッシュ（mesh.glb, 部屋座標・縮尺補正前）。 */
+export function useMesh(roomId: string, enabled: boolean): ArrayBuffer | null {
+  const [mesh, setMesh] = useState<ArrayBuffer | null>(null);
+  useEffect(() => {
+    let alive = true;
+    setMesh(null);
+    if (!enabled) return;
+    db.getMesh(roomId).then((buf) => { if (alive) setMesh(buf); });
+    return () => { alive = false; };
+  }, [roomId, enabled]);
+  return mesh;
+}
+
 export interface SurfaceImages { walls: Map<number, string>; floor?: { url: string; bbox: [number, number, number, number] } }
 
 /** 壁・床に写真を貼った画像（blob の URL）。部屋の形を手で直した後など、今の形に貼れない場合は null。 */

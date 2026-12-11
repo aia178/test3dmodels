@@ -1,3 +1,4 @@
+
 @echo off
 rem RoomFit launcher. ASCII only on purpose: Japanese text in a .cmd file is misread by cmd.exe (code page 932).
 rem Needs: Node.js 22+, uv (https://docs.astral.sh/uv/). See README.md for details.

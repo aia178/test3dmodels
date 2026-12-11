@@ -2,7 +2,7 @@
 import { useState } from 'preact/hooks';
 import type { Fixture, FixtureType, Obstacle, Room, Vec2 } from '../core/types';
 import {
-  FIXTURE_DEFAULTS, accuracyTable, addMeasurement, calibrateByCeiling, edgeLength, moveEdge, nearestEdge, newFixture, removeFixture, removeMeasurement,
+  FIXTURE_DEFAULTS, accuracyTable, addMeasurement, calibrateByCeiling, edgeLength, isCalibrated, moveEdge, nearestEdge, newFixture, removeFixture, removeMeasurement,
   removeObstacle, setCeiling, setEdgeStatus, upsertFixture, upsertObstacle,
 } from '../core/room';
 import { roomTolerance } from '../core/judge';
@@ -15,6 +15,14 @@ import { useCloud } from './cloud';
 import { PhotoMeasure, pickDistance, type Pick3 } from './PhotoMeasure';
 
 const EDGE_LABEL = { observed: '自動で復元（未確認）', unobserved: '形が分からない（未確認）', confirmed: '確認済み', manual: '手入力' } as const;
+const SCALE_SOURCE_LABEL: Record<string, string> = {
+  ba_marker: 'BA 複数視点 AprilTag 三角測量（実寸）',
+  ba_ar_sim3: 'BA カメラ姿勢 + ARCore 軌跡の Sim(3) 整列',
+  ba_model: 'BA 形状 + モデル推定縮尺',
+  ar_pose: 'ARCore のカメラ姿勢（実寸の手がかりあり）',
+  ar_pose_weak: 'ARCore のカメラ姿勢（カメラの移動が小さいため実測での確認を推奨）',
+  model: '写真のみから推定',
+};
 
 export function RoomCheck(props: { roomId: string }) {
   const { data: room } = useLive(() => db.get('rooms', props.roomId), [props.roomId]);
@@ -25,6 +33,7 @@ export function RoomCheck(props: { roomId: string }) {
   const [addType, setAddType] = useState<FixtureType | null>(null);
   const [pick, setPick] = useState<Vec2[]>([]);
   const [photoPick, setPhotoPick] = useState<Pick3[]>([]);
+  const [photoRefining, setPhotoRefining] = useState(false);
   const [pickMode, setPickMode] = useState<'photo' | 'plan'>('photo');
   const [ceilIn, setCeilIn] = useState<number | null>(null);
   const [mLabel, setMLabel] = useState('');
@@ -39,8 +48,14 @@ export function RoomCheck(props: { roomId: string }) {
   const tryDo = (f: () => Room) => { try { void save(f()); } catch (e) { setErr((e as Error).message); } };
   const acc = accuracyTable(room);
   const tol = roomTolerance(room);
-  const hasCal = room.measurements.some((m) => m.role === 'calibration');
+  const hasCal = isCalibrated(room);
   const hasViews = (room.views?.length ?? 0) > 0;
+  const usePhotoMode = hasViews && pickMode === 'photo';
+  const selectedSpanM = usePhotoMode
+    ? (photoPick.length === 2 ? pickDistance(photoPick[0], photoPick[1]) : null)
+    : (pick.length === 2 ? dist(pick[0], pick[1]) : null);
+  const tooClose = selectedSpanM != null && selectedSpanM < 0.05;
+  const shortCalSpan = !hasCal && ((selectedSpanM != null && selectedSpanM >= 0.05 && selectedSpanM < 0.5) || (mLen != null && mLen < 0.5));
   const ob = room.obstacles.find((o) => o.id === obId) ?? null;
   const fx = room.fixtures.find((f) => f.id === fxId) ?? null;
 
@@ -85,8 +100,8 @@ export function RoomCheck(props: { roomId: string }) {
           <Plan2D room={room} focusKey={String(room.scale.factor)} cloud={showCloud ? cloud?.pos : null} showEdgeNumbers showLengths selectedEdge={tab === 'shape' ? edge : null}
             selectedObstacleId={obId} selectedFixtureId={fxId} pickPoints={tab === 'scale' ? pick : []}
             onTapEdge={(e, p) => onTapAny(p, e)} onTapFloor={(p) => { if (tab === 'scale') onTapAny(p); else { setEdge(null); setObId(null); setFxId(null); } }}
-            onTapObstacle={(id) => { if (tab === 'scale') return; setTab('shape'); setObId(id); setEdge(null); }}
-            onTapFixture={(id) => { if (tab === 'scale') return; setTab('fixtures'); setFxId(id); }}
+            onTapObstacle={tab === 'scale' ? undefined : (id) => { setTab('shape'); setObId(id); setEdge(null); }}
+            onTapFixture={tab === 'scale' ? undefined : (id) => { setTab('fixtures'); setFxId(id); }}
             onMoveObstacle={tab === 'shape' ? (id, dx, dz, done) => {
               const o = room.obstacles.find((x) => x.id === id); if (!o) return;
               if (done) return;
@@ -161,6 +176,9 @@ export function RoomCheck(props: { roomId: string }) {
           {tab === 'scale' && (
             <>
               <Notice kind={room.scale.status === 'model_estimate' ? 'warn' : 'info'}>{tol.basis}</Notice>
+              {room.scaleSource && (
+                <p class="muted small">復元時の大きさの根拠: <b>{SCALE_SOURCE_LABEL[room.scaleSource] ?? room.scaleSource}</b></p>
+              )}
               <section class="panel-card">
                 <h3>{hasCal ? '別の場所でも確かめる（検証）' : '長さの分かる場所で大きさを合わせる（任意）'}</h3>
                 {!hasCal && <p class="small">しなくても配置は試せます。メジャーが無ければ、寸法の分かっている物（手持ちの家具の幅、扉の幅など）でも構いません。</p>}
@@ -170,9 +188,9 @@ export function RoomCheck(props: { roomId: string }) {
                     <button class={pickMode === 'plan' ? 'on' : ''} aria-pressed={pickMode === 'plan'} onClick={() => setPickMode('plan')}>平面図で選ぶ</button>
                   </div>
                 )}
-                {hasViews && pickMode === 'photo' ? (
+                {usePhotoMode ? (
                   <>
-                    <PhotoMeasure room={room} picks={photoPick} onPicks={setPhotoPick} />
+                    <PhotoMeasure room={room} picks={photoPick} onPicks={setPhotoPick} onRefining={setPhotoRefining} />
                     <p class="muted small">扉の幅・高さのように、端がはっきりした長い物ほど正確に合わせられます（短い物は、タップのずれが大きく効きます）。</p>
                   </>
                 ) : (
@@ -184,10 +202,12 @@ export function RoomCheck(props: { roomId: string }) {
                     <p>選んだ点: {pick.length === 0 ? 'なし' : pick.length === 1 ? 'A のみ（B をタップ）' : <>A・B（いまの図での長さ 約 <b>{fmtCm(dist(pick[0], pick[1]))}</b>）</>} {pick.length > 0 && <button class="link" onClick={() => setPick([])}>選び直す</button>}</p>
                   </>
                 )}
+                {tooClose && <Notice kind="error">2 点が近すぎます（5cm 未満）。離れた 2 点を選び直してください。</Notice>}
+                {shortCalSpan && <Notice kind="warn">50cm 未満の短い区間で縮尺を合わせると、タップの数 mm〜1cm のずれが部屋全体に何倍にも広がります。扉の幅・高さや壁の幅など、50cm 以上の長い区間をおすすめします。</Notice>}
                 <label class="field"><span>場所の名前（任意）</span><input value={mLabel} onInput={(e) => setMLabel((e.target as HTMLInputElement).value)} placeholder="例: 窓側の壁の幅" maxLength={30} /></label>
                 <CmField label="実際の長さ" value={mLen} onChange={setMLen} min={1} />
-                <button class="primary block" onClick={saveMeasurement} disabled={(hasViews && pickMode === 'photo' ? photoPick.length : pick.length) !== 2 || !mLen}>{hasCal ? '検証として記録する' : 'この長さで縮尺を合わせる'}</button>
-                {hasViews && pickMode === 'photo' && photoPick.length === 2 && mLen ? <p class="small">実際の長さ ÷ 復元での長さ = <b>{(mLen / pickDistance(photoPick[0], photoPick[1])).toFixed(3)}</b>{hasCal ? '（1.000 に近いほど合っています）' : '（この比で部屋全体の大きさを直します）'}</p> : null}
+                <button class="primary block" onClick={saveMeasurement} disabled={(usePhotoMode ? photoPick.length : pick.length) !== 2 || !mLen || tooClose || (usePhotoMode && photoRefining)}>{usePhotoMode && photoRefining ? 'ほかの写真で確認中…' : hasCal ? '検証として記録する' : 'この長さで縮尺を合わせる'}</button>
+                {usePhotoMode && photoPick.length === 2 && mLen && selectedSpanM != null && selectedSpanM >= 0.05 ? <p class="small">実際の長さ ÷ 復元での長さ = <b>{(mLen / selectedSpanM).toFixed(3)}</b>{hasCal ? '（1.000 に近いほど合っています）' : '（この比で部屋全体の大きさを直します）'}</p> : null}
                 {!hasCal && <p class="muted small">縮尺合わせで直るのは全体の大きさだけです。部屋のゆがみや一部のずれは直りません。そのため、合わせたあとに別の場所（5 か所以上を推奨）を測って確かめます。</p>}
               </section>
               {!hasCal && room.scale.status === 'model_estimate' && room.ceiling.status === 'observed' && room.ceiling.height != null && (

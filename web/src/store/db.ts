@@ -1,13 +1,14 @@
 // 端末内の保存（IndexedDB）。アカウント登録なしで使える。部屋・家具・配置案は変更のたびに保存する。
 import { openDB, type IDBPDatabase } from 'idb';
 import type { Furniture, JudgeSettings, Layout, Room } from '../core/types';
+import type { PhotoExif } from '../core/exif';
 import { DEFAULT_SETTINGS } from '../core/judge';
 import { addMeasurement, applyJobResult, newRoomBase, type JobRoomLike } from '../core/room';
 
 export interface PendingCapture {
   roomId: string;
   /** 送信前の写真。送信・復元が終わったら消す。 */
-  photos: { id: string; name: string; blob: Blob; warn: string[] }[];
+  photos: { id: string; name: string; blob: Blob; warn: string[]; exif?: PhotoExif; unreadable?: boolean }[];
   jobId?: string;
   jobStartedAt?: string;
 }
@@ -66,11 +67,23 @@ export async function getSettings(): Promise<JudgeSettings> {
   return { ...DEFAULT_SETTINGS, ...(await getMeta<Partial<JudgeSettings>>('settings', {})) };
 }
 
+export async function getMesh(roomId: string): Promise<ArrayBuffer | null> {
+  const b = await get('blobs', `mesh:${roomId}`);
+  return b && b.blob instanceof ArrayBuffer ? b.blob : null;
+}
+export async function putMesh(roomId: string, buf: ArrayBuffer): Promise<void> {
+  await put('blobs', { id: `mesh:${roomId}`, blob: buf });
+}
+export async function delMesh(roomId: string): Promise<void> {
+  await del('blobs', `mesh:${roomId}`);
+}
+
 export async function deleteRoom(roomId: string) {
   const d = await db();
   for (const l of await layoutsOf(roomId)) await d.delete('layouts', l.id);
   await d.delete('captures', roomId);
   await d.delete('blobs', `cloud:${roomId}`);
+  await d.delete('blobs', `mesh:${roomId}`);
   const room = (await d.get('rooms', roomId)) as Room | undefined;
   for (const v of room?.views ?? []) { await d.delete('blobs', `view:${roomId}:${v.n}:jpg`); await d.delete('blobs', `view:${roomId}:${v.n}:xyz`); }
   for (const f of surfaceFiles(room)) await d.delete('blobs', `surface:${roomId}:${f}`);
@@ -99,8 +112,8 @@ export async function deleteEverything() {
 export async function exportBackup(): Promise<string> {
   return JSON.stringify({
     app: 'roomfit', version: 1, exportedAt: now(),
-    note: '写真と点群は含みません（部屋の形・家具・配置案のみ）。',
-    rooms: (await getAll('rooms')).map((r) => ({ ...r, hasPointCloud: false })),
+    note: '写真・点群・3Dメッシュは含みません（部屋の形・家具・配置案のみ）。',
+    rooms: (await getAll('rooms')).map((r) => ({ ...r, hasPointCloud: false, hasMesh: false })),
     furniture: (await getAll('furniture')).map((f) => ({ ...f, photoIds: [] })),
     layouts: await getAll('layouts'),
   }, null, 1);
@@ -123,15 +136,15 @@ export function surfaceFiles(room: Room | undefined): string[] {
   return s ? [...s.walls.map((w) => w.file), ...(s.floor ? [s.floor.file] : [])] : [];
 }
 
-// ---- 部屋ファイル: 1 つの部屋を、復元した点・配置案・使っている家具ごと 1 ファイルにする。
-// 別のブラウザや端末へ移すとき、発表用に用意しておくときに使う。元の写真は含まない。
-function toBase64(buf: ArrayBuffer): string {
+// ---- 部屋ファイル: 1 つの部屋を、復元した点・3Dメッシュ・配置案・使っている家具ごと 1 ファイルにする。
+// 別のブラウザや端末へ移すとき、Colab オフライン結果の取り込みや発表用に用意しておくときに使う。元の写真は含まない。
+export function toBase64(buf: ArrayBuffer): string {
   const b = new Uint8Array(buf);
   let s = '';
   for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
   return btoa(s);
 }
-function fromBase64(text: string): ArrayBuffer {
+export function fromBase64(text: string): ArrayBuffer {
   const s = atob(text);
   const b = new Uint8Array(s.length);
   for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
@@ -145,6 +158,7 @@ export async function exportRoomFile(roomId: string): Promise<{ name: string; te
   const used = new Set(layouts.flatMap((l) => l.items.map((p) => p.furnitureId)));
   const furniture = (await getAll('furniture')).filter((f) => used.has(f.id)).map((f) => ({ ...f, photoIds: [] }));
   const cloud = await get('blobs', `cloud:${roomId}`);
+  const mesh = await get('blobs', `mesh:${roomId}`);
   const views = [];
   for (const v of room.views ?? []) {
     const j = await get('blobs', `view:${roomId}:${v.n}:jpg`), x = await get('blobs', `view:${roomId}:${v.n}:xyz`);
@@ -157,8 +171,11 @@ export async function exportRoomFile(roomId: string): Promise<{ name: string; te
   }
   const text = JSON.stringify({
     app: 'roomfit', kind: 'room', version: 1, exportedAt: now(), name: room.name,
-    note: '復元した点（色つき）、壁・床に貼った写真、位置を選ぶための縮小した写真を含みます。',
-    room, layouts, furniture, views, cloudB64: cloud && cloud.blob instanceof ArrayBuffer ? toBase64(cloud.blob) : null, surfacesB64,
+    note: '復元した点（色つき）、3Dメッシュ、壁・床に貼った写真、位置を選ぶための縮小した写真を含みます。',
+    room, layouts, furniture, views,
+    cloudB64: cloud && cloud.blob instanceof ArrayBuffer ? toBase64(cloud.blob) : null,
+    meshGlb: mesh && mesh.blob instanceof ArrayBuffer ? toBase64(mesh.blob) : null,
+    surfacesB64,
   });
   return { name: room.name, text };
 }
@@ -167,6 +184,8 @@ export async function exportRoomFile(roomId: string): Promise<{ name: string; te
 export async function importRoomFile(text: string): Promise<Room> {
   let data: {
     app?: string; kind?: string; name?: string; room?: Room; layouts?: Layout[]; furniture?: Furniture[]; cloudB64?: string | null;
+    meshGlb?: string | null;
+    meshGlbB64?: string | null;
     jobResult?: JobRoomLike;
     /** 復元結果のファイルに、検証用の測定を最初から入れておく場合（デモ・検証用） */
     measurements?: Room['measurements'];
@@ -196,6 +215,9 @@ export async function importRoomFile(text: string): Promise<Room> {
   const d = await db();
   const cloud = data.cloudB64 ? fromBase64(data.cloudB64) : null;
   if (cloud) await d.put('blobs', { id: `cloud:${id}`, blob: cloud });
+  const meshB64 = data.meshGlb ?? data.meshGlbB64 ?? null;
+  const mesh = meshB64 ? fromBase64(meshB64) : null;
+  if (mesh) await d.put('blobs', { id: `mesh:${id}`, blob: mesh });
   const views = data.views ?? [];
   for (const v of views) {
     await d.put('blobs', { id: `view:${id}:${v.n}:jpg`, blob: new Blob([fromBase64(v.jpgB64)], { type: 'image/jpeg' }) });
@@ -207,7 +229,7 @@ export async function importRoomFile(text: string): Promise<Room> {
     if (!b64) { haveAllSurfaces = false; continue; }
     await d.put('blobs', { id: `surface:${id}:${f}`, blob: new Blob([fromBase64(b64)], { type: 'image/jpeg' }) });
   }
-  room = { ...room, hasPointCloud: !!cloud, views: views.map((v) => ({ n: v.n, w: v.w, h: v.h })), ...(haveAllSurfaces ? {} : { surfaces: undefined }) };
+  room = { ...room, hasPointCloud: !!cloud, hasMesh: !!mesh, views: views.map((v) => ({ n: v.n, w: v.w, h: v.h })), ...(haveAllSurfaces ? {} : { surfaces: undefined }) };
   await d.put('rooms', room);
   for (const f of data.furniture ?? []) if (!(await d.get('furniture', f.id))) await d.put('furniture', f);
   // 配置案の位置は、読み込んだ後の部屋（縮尺合わせ後）の座標で書いてあるものとして、そのまま使う

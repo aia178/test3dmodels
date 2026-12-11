@@ -252,13 +252,15 @@ def wall_corner_shear(xz_wall: np.ndarray, max_dev_deg: float = 10.0) -> tuple[n
 # ---------------------------------------------------------------- グリッド
 
 def _carve_free(cams_xz: np.ndarray, pts_xz: np.ndarray, cam_idx: np.ndarray, origin: np.ndarray,
-                cell: float, shape: tuple[int, int]) -> np.ndarray:
-    """カメラから各点への視線が通ったマスを「見通せた＝空いている」とする。"""
+                cell: float, shape: tuple[int, int], max_ray_m: float = 25.0) -> np.ndarray:
+    """カメラから各点への視線が通ったマスを「見通せた＝空いている」とする。異常に遠い外れ点（窓外の遠景など）は無視する。"""
     free = np.zeros(shape, dtype=bool)
     src = cams_xz[cam_idx]
     vec = pts_xz - src
     dist = np.linalg.norm(vec, axis=1)
-    keep = dist > 3 * cell
+    keep = (dist > 3 * cell) & (dist <= max_ray_m)
+    if not keep.any():
+        return free
     src, vec, dist = src[keep], vec[keep], dist[keep]
     stop = (dist - 2.0 * cell) / dist  # 点の手前 2 マスで止める（壁自体は削らない）
     for t in np.linspace(0.0, 1.0, int(np.ceil(dist.max() / (cell * 0.7))) + 1):
@@ -316,12 +318,13 @@ def _trace_outer_boundary(mask: np.ndarray) -> list[tuple[int, int]]:
 
 
 def _cluster_1d(values: np.ndarray, weights: np.ndarray, tol: float) -> np.ndarray:
-    """値を tol 以内でまとめ、各値をクラスタの重み付き平均へ置き換える。"""
+    """値の幅（最大−最小）が tol 以内に収まるクラスタへまとめ、各クラスタの重み付き平均へ置き換える。
+    単連結（隣との差だけを見る）だと小さな段差の連続が連鎖して大きな出っ張りまで潰れるため、クラスタ先頭からの幅で切る。"""
     order = np.argsort(values)
     out = values.astype(float).copy()
     start = 0
     for k in range(1, len(order) + 1):
-        if k == len(order) or values[order[k]] - values[order[k - 1]] > tol:
+        if k == len(order) or values[order[k]] - values[order[start]] > tol:
             idx = order[start:k]
             w = weights[idx]
             out[idx] = float((values[idx] * w).sum() / max(w.sum(), 1e-9))
@@ -329,8 +332,29 @@ def _cluster_1d(values: np.ndarray, weights: np.ndarray, tol: float) -> np.ndarr
     return out
 
 
+def _clean_rectilinear(v: np.ndarray) -> np.ndarray:
+    """長さ 0 の辺や同一直線上の冗長頂点を除く。"""
+    for _ in range(4):
+        n = len(v)
+        if n < 4:
+            return v
+        keep = []
+        for k in range(n):
+            a, b, c = v[k - 1], v[k], v[(k + 1) % n]
+            if np.abs(b - a).sum() < 1e-6:
+                continue
+            cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+            if abs(cross) < 1e-9 and np.abs(c - b).sum() > 1e-6:
+                continue
+            keep.append(k)
+        if len(keep) == n:
+            break
+        v = v[keep]
+    return v
+
+
 def simplify_rectilinear(verts: np.ndarray, tol: float, min_edge: float) -> np.ndarray:
-    """直交多角形の小さな段差（tol 未満）をまとめる。tol 以上の段差は残す。"""
+    """直交多角形の小さな段差（tol 未満）をまとめ、min_edge 未満の短い辺を隣へ吸収する。tol 以上の段差は残す。"""
     v = verts.astype(float).copy()
     for _ in range(6):
         n = len(v)
@@ -349,21 +373,33 @@ def simplify_rectilinear(verts: np.ndarray, tol: float, min_edge: float) -> np.n
             for e, val in zip(sel, snapped):
                 newv[e, axis] = val
                 newv[(e + 1) % n, axis] = val
-        v = newv
-        # 長さ 0 の辺・同一直線の頂点を削除
-        keep = []
-        n = len(v)
-        for k in range(n):
-            a, b, c = v[k - 1], v[k], v[(k + 1) % n]
-            if np.abs(b - a).sum() < 1e-6:
-                continue
-            cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
-            if abs(cross) < 1e-9 and np.abs(c - b).sum() > 1e-6:
-                continue
-            keep.append(k)
-        if len(keep) == n:
+        v_clean = _clean_rectilinear(newv)
+        changed = len(v_clean) != n
+        v = v_clean
+        # min_edge より短い辺を、隣接する長い平行辺へ吸収する
+        if min_edge > 0 and len(v) > 4:
+            n = len(v)
+            nxt = np.roll(v, -1, axis=0)
+            length = np.abs(nxt - v).sum(axis=1)
+            short = int(np.argmin(length))
+            if length[short] < min_edge:
+                p_edge = (short - 1) % n
+                n_edge = (short + 1) % n
+                # short の伸びる軸 (= 隣り合う平行辺の法線軸)
+                short_ax = 0 if abs(v[n_edge, 1] - v[short, 1]) < 1e-9 else 1
+                # より長い隣接辺の位置へ短い隣接辺を寄せる
+                if length[p_edge] >= length[n_edge]:
+                    target = v[short, short_ax]
+                    v[n_edge, short_ax] = target
+                    v[(n_edge + 1) % n, short_ax] = target
+                else:
+                    target = v[n_edge, short_ax]
+                    v[p_edge, short_ax] = target
+                    v[short, short_ax] = target
+                v = _clean_rectilinear(v)
+                changed = True
+        if not changed:
             break
-        v = v[keep]
     return v
 
 
@@ -380,22 +416,26 @@ def build_room_structure(points_world: np.ndarray, cam2world: np.ndarray, point_
     up0 = estimate_up_from_cameras(cam2world) if up_hint is None else np.asarray(up_hint, float) / np.linalg.norm(up_hint)
     n, d, ceiling, ceiling_obs, diag = find_floor_and_ceiling(points_world, up0)
     R = rotation_up_to_y(n)
-    pts = points_world @ R.T
-    pts[:, 1] -= d
-    cams = cam2world[:, :3, 3] @ R.T
-    cams[:, 1] -= d
+    pts_lvl = points_world @ R.T
+    cams_lvl = cam2world[:, :3, 3] @ R.T
+    # X/Z 原点を部屋の中央付近へ寄せる（int16 mm 座標の ±32m オーバーフローを防ぎ、2D せん断の原点ずれも抑える）
+    cx, cz = float(np.median(pts_lvl[:, 0])), float(np.median(pts_lvl[:, 2]))
+    shift = np.array([cx, d, cz], dtype=np.float64)
+    pts_c = pts_lvl - shift
+    cams_c = cams_lvl - shift
 
-    top = ceiling if ceiling is not None else float(np.percentile(pts[:, 1], 99))
+    top = ceiling if ceiling is not None else float(np.percentile(pts_c[:, 1], 99))
     if top < 1.2:
         raise StructureError("too_low", "床から上の範囲がほとんど復元できていません。壁が写る写真を追加してください。")
-    band = (pts[:, 1] > 0.15) & (pts[:, 1] < top - 0.10)
+    band = (pts_c[:, 1] > 0.15) & (pts_c[:, 1] < top - 0.10)
 
-    # 壁どうしの角のずれを直す（床平面内のせん断。高さは変えない）
-    A2, rect_info = wall_corner_shear(pts[band][:, [0, 2]])
+    # 2D 輪郭抽出用: 壁どうしの角のずれを床平面内のせん断で直す。
+    # 3D 点群・距離計測・マーカー縮尺に使う T_room_from_world にはせん断を混ぜず、厳密な剛体回転 SO(3) (det=+1) を保つ。
+    A2, rect_info = wall_corner_shear(pts_c[band][:, [0, 2]])
     A3 = np.eye(3)
     A3[np.ix_([0, 2], [0, 2])] = A2
-    pts = pts @ A3.T
-    cams = cams @ A3.T
+    pts = pts_c @ A3.T
+    cams = cams_c @ A3.T
 
     # 壁の主方向を軸へ合わせる（床平面内の回転のみ）
     yaw = dominant_yaw(pts[band][:, [0, 2]])
@@ -404,7 +444,8 @@ def build_room_structure(points_world: np.ndarray, cam2world: np.ndarray, point_
     assert np.linalg.det(Ryaw) > 0.999
     pts = pts @ Ryaw.T
     cams = cams @ Ryaw.T
-    Rfull = Ryaw @ A3 @ R  # 回転と、必要なら小さなせん断（鏡映は含まない）
+    R_ortho = Ryaw @ R            # 厳密な回転行列 SO(3) (det=+1)
+    R_plan = Ryaw @ A3 @ R        # 2D 輪郭・壁写真投影用の変換（rectified=True のときのみ微小せん断を含む）
 
     xz = pts[:, [0, 2]]
     # 離れて撮ると足もとの床は写らないので、カメラも範囲に入れる（入れないと、カメラのまわりの空間を探せない）
@@ -491,9 +532,11 @@ def build_room_structure(points_world: np.ndarray, cam2world: np.ndarray, point_
         else:
             out_sign = dirv if ccw else -dirv
         rel = (wall_pts[:, norm_ax] - cpos) * out_sign
-        m = (wall_pts[:, along] > t0 + 0.02) & (wall_pts[:, along] < t1 - 0.02) & (rel > -0.06) & (rel < 0.12)
-        cnt = int(m.sum())
         length = max(t1 - t0, 1e-6)
+        margin = min(0.05, 0.25 * length)
+        rel_hi = min(0.12, max(0.05, 0.4 * length))
+        m = (wall_pts[:, along] > t0 + margin) & (wall_pts[:, along] < t1 - margin) & (rel > -0.06) & (rel < rel_hi)
+        cnt = int(m.sum())
         # 辺に沿って点がどれだけ途切れず並んでいるか
         if cnt:
             bins = max(1, int(length / 0.05))
@@ -522,9 +565,15 @@ def build_room_structure(points_world: np.ndarray, cam2world: np.ndarray, point_
         support = support[1:] + support[:1]
 
     T = np.eye(4)
-    T[:3, :3] = Rfull
-    T[:3, 3] = Ryaw @ np.array([0.0, -d, 0.0])
+    T[:3, :3] = R_ortho
+    T[:3, 3] = -(Ryaw @ shift)
+    assert np.isclose(np.linalg.det(T[:3, :3]), 1.0, atol=1e-6)
     diag.update(rect_info)
+    if rect_info.get("rectified"):
+        T_plan = np.eye(4)
+        T_plan[:3, :3] = R_plan
+        T_plan[:3, 3] = -(Ryaw @ A3 @ shift)
+        diag["T_plan_from_world"] = T_plan.round(6).tolist()
     diag.update({
         "grid_shape": [int(shape[0]), int(shape[1])],
         "cell_m": p.cell,

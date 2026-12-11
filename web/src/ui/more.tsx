@@ -1,5 +1,5 @@
 // 比較と設定。
-import { useRef, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Layout, Placement, Room } from '../core/types';
 import { judgeLayout, roomTolerance } from '../core/judge';
 import { floorArea } from '../core/room';
@@ -89,11 +89,84 @@ export function Compare() {
 }
 
 export function Settings() {
-  const { data: h, error: hErr } = useLive(() => api.health(), []);
+  const { data: h, error: hErr, reload: reloadHealth } = useLive(() => api.health(), []);
   const { data: counts } = useLive(async () => ({ rooms: (await db.getAll('rooms')).length, furniture: (await db.getAll('furniture')).length, layouts: (await db.getAll('layouts')).length }));
   const fileRef = useRef<HTMLInputElement>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [showLog, setShowLog] = useState(false);
+
+  // Colab GPU 高精度モード設定
+  const [gpuCfg, setGpuCfg] = useState<api.GpuConfig | null>(null);
+  const [gpuUrl, setGpuUrl] = useState('');
+  const [gpuToken, setGpuToken] = useState('');
+  const [gpuMode, setGpuMode] = useState('auto');
+  const [fallbackCpu, setFallbackCpu] = useState(true);
+  const [gpuBusy, setGpuBusy] = useState(false);
+  const [gpuNotice, setGpuNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    api.getGpu().then((c) => {
+      if (!alive) return;
+      setGpuCfg(c);
+      setGpuUrl(c.url || '');
+      setGpuMode(c.mode || 'auto');
+      setFallbackCpu(c.fallback_to_cpu !== false);
+    }).catch(() => { /* サーバー未起動や旧サーバーでは無視 */ });
+    return () => { alive = false; };
+  }, []);
+
+  const connectGpu = async () => {
+    const trimmedUrl = gpuUrl.trim();
+    if (!trimmedUrl) {
+      setGpuNotice({ kind: 'error', text: 'Colab に表示された URL（https://...trycloudflare.com）を入力してください。' });
+      return;
+    }
+    setGpuBusy(true);
+    setGpuNotice(null);
+    try {
+      const raw = await api.setGpu({
+        url: trimmedUrl,
+        ...(gpuToken.trim() ? { token: gpuToken.trim() } : {}),
+        mode: gpuMode,
+        enabled: true,
+        fallback_to_cpu: fallbackCpu,
+      });
+      const { config, probe } = api.normalizeGpuSetResponse(raw);
+      setGpuCfg(config);
+      setGpuUrl(config.url || trimmedUrl);
+      setGpuToken('');
+      reloadHealth();
+      if (probe && !probe.ok) {
+        setGpuNotice({ kind: 'error', text: probe.error || 'Colab GPU への接続確認に失敗しました。URL とトークン、Colab の起動状態を確認してください。' });
+      } else {
+        const gpuLabel = probe?.gpu ? `${probe.gpu}${probe.vram_gb != null ? ` (${probe.vram_gb} GB VRAM)` : ''}` : 'GPU 検出済み';
+        const maxLabel = probe?.max_photos ? `・最大 ${probe.max_photos} 枚` : '';
+        setGpuNotice({ kind: 'info', text: `接続しました: ${gpuLabel}${maxLabel}` });
+      }
+    } catch (e) {
+      setGpuNotice({ kind: 'error', text: (e as Error).message });
+    } finally {
+      setGpuBusy(false);
+    }
+  };
+
+  const disconnectGpu = async () => {
+    setGpuBusy(true);
+    setGpuNotice(null);
+    try {
+      await api.clearGpu();
+      setGpuCfg({ configured: false, enabled: false, url: '', token_set: false, mode: 'auto', fallback_to_cpu: true });
+      setGpuUrl('');
+      setGpuToken('');
+      reloadHealth();
+      setGpuNotice({ kind: 'info', text: 'Colab GPU を切断し、ローカル CPU モードに戻しました。' });
+    } catch (e) {
+      setGpuNotice({ kind: 'error', text: (e as Error).message });
+    } finally {
+      setGpuBusy(false);
+    }
+  };
   const backup = async () => {
     const blob = new Blob([await db.exportBackup()], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `roomfit-backup-${new Date().toISOString().slice(0, 10)}.json`; a.click(); URL.revokeObjectURL(a.href);
@@ -117,6 +190,49 @@ export function Settings() {
         <p>写真から部屋を作るときだけ、写真を RoomFit サーバーへ送ります。{h ? h.photo_destination : ''}</p>
         {hErr && <Notice kind="warn">{hErr}（写真からの復元以外は、このまま使えます）</Notice>}
         {counts && <p class="muted">いまの保存数: 部屋 {counts.rooms}、家具 {counts.furniture}、配置案 {counts.layouts}</p>}
+
+        <h2>Colab GPU 高精度モード</h2>
+        <section class="panel-card">
+          <p>
+            現在の状態:{' '}
+            <span class="tag">
+              {(gpuCfg?.enabled && gpuCfg.configured) || h?.gpu_enabled
+                ? `⚡ Colab GPU 接続中 (${gpuCfg?.url || h?.gpu_url || '設定済み'})`
+                : '💻 ローカル CPU'}
+            </span>
+          </p>
+          <label class="field">
+            <span>Colab URL</span>
+            <input type="url" value={gpuUrl} onInput={(e) => setGpuUrl((e.target as HTMLInputElement).value)} placeholder="https://xxxx.trycloudflare.com" />
+          </label>
+          <label class="field">
+            <span>トークン</span>
+            <input type="password" value={gpuToken} onInput={(e) => setGpuToken((e.target as HTMLInputElement).value)} placeholder={gpuCfg?.token_set ? '（保存済み・変更するときのみ入力）' : 'Colab に表示されたトークン'} />
+          </label>
+          <label class="field">
+            <span>復元モード</span>
+            <select value={gpuMode} onChange={(e) => setGpuMode((e.target as HTMLSelectElement).value)}>
+              <option value="auto">auto（自動・おすすめ）</option>
+              <option value="hybrid">hybrid（ALIKED+LightGlue BA + 1.5cm TSDF）</option>
+              <option value="mapanything">mapanything（MapAnything GPU）</option>
+            </select>
+          </label>
+          <label class="check">
+            <input type="checkbox" checked={fallbackCpu} onChange={(e) => setFallbackCpu((e.target as HTMLInputElement).checked)} />
+            <span>接続失敗時はローカル CPU に自動切替</span>
+          </label>
+          <div class="btn-row">
+            <button class="primary" disabled={gpuBusy} onClick={() => void connectGpu()}>{gpuBusy ? '接続確認中…' : '接続テスト＆保存'}</button>
+            <button disabled={gpuBusy || (!gpuCfg?.configured && !h?.gpu_configured)} onClick={() => void disconnectGpu()}>切断して CPU に戻す</button>
+          </div>
+          {gpuNotice && <Notice kind={gpuNotice.kind === 'error' ? 'error' : 'info'}>{gpuNotice.text}</Notice>}
+          <ol class="muted small">
+            <li>Google Colab で <code>colab/RoomFit_GPU_Worker.ipynb</code> を開き、GPU（T4 / L4 / A100）で実行します。</li>
+            <li>セル 3 に表示される <code>https://...trycloudflare.com</code> の URL とトークンを上に貼り付けます。</li>
+            <li>「接続テスト＆保存」を押すと、最大 80 枚の高精度復元と 1.5cm 3D メッシュ表示が使えます。</li>
+          </ol>
+        </section>
+
         <h2>バックアップ</h2>
         <div class="btn-row">
           <button onClick={backup}>バックアップを保存</button>

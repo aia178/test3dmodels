@@ -39,22 +39,61 @@ def umeyama(src: np.ndarray, dst: np.ndarray, scale: float | None = None) -> tup
     """dst ≈ s·R·src + t となる拡大縮小 s・回転 R・移動 t（最小二乗）。scale を渡すと、s をその値に固定して R と t だけ求める。"""
     ms, md = src.mean(0), dst.mean(0)
     a, b = src - ms, dst - md
-    U, S, Vt = np.linalg.svd(b.T @ a / len(src))
+    U, S, Vt = np.linalg.svd(b.T @ a / max(len(src), 1))
     D = np.eye(3)
     if np.linalg.det(U) * np.linalg.det(Vt) < 0:
         D[2, 2] = -1
     R = U @ D @ Vt
-    s = float(np.trace(np.diag(S) @ D) / (a ** 2).sum(1).mean()) if scale is None else float(scale)
+    var = float((a ** 2).sum(1).mean())
+    s = float(np.trace(np.diag(S) @ D) / max(var, 1e-12)) if scale is None else float(scale)
     return s, R, md - s * R @ ms
 
 
-def robust_similarity(src: np.ndarray, dst: np.ndarray, rounds: int = 6, scale: float | None = None) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
-    """はずれを除きながら変換を求める。戻り値の最後は、残った対応での残差 [m]。scale を渡すと拡大縮小はその値に固定する。"""
-    keep = np.ones(len(src), bool)
+def robust_similarity(src: np.ndarray, dst: np.ndarray, rounds: int = 6, scale: float | None = None,
+                      ransac_iters: int = 100, ransac_thresh: float = 0.08) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    """RANSAC で大きな外れ値（窓外の遠景など）を除いて初期解を得てから、反復的に外れ値を除いて変換を求める。
+    戻り値の最後は、最終的な変換での内点残差 [m]。scale を渡すと拡大縮小はその値に固定する。"""
+    n = len(src)
+    if n < 3:
+        raise ValueError("対応点が少なすぎます")
+    rng = np.random.default_rng(0)
+    # 評価用サブサンプル（最大 20,000 点）で 3 点 RANSAC 初期化
+    ev_step = max(1, n // 20000)
+    es, ed = src[::ev_step], dst[::ev_step]
+    best_cnt, best_model = -1, None
+    for _ in range(ransac_iters):
+        idx = rng.choice(len(es), 3, replace=False)
+        ps, pd = es[idx], ed[idx]
+        if float(np.linalg.norm(np.cross(ps[1] - ps[0], ps[2] - ps[0]))) < 1e-5:
+            continue
+        s0, R0, t0 = umeyama(ps, pd, scale)
+        if not np.isfinite(s0) or s0 <= 0.1 or s0 > 10.0:
+            continue
+        res0 = np.linalg.norm(es @ R0.T * s0 + t0 - ed, axis=1)
+        cnt = int((res0 < ransac_thresh).sum())
+        if cnt > best_cnt:
+            best_cnt, best_model = cnt, (s0, R0, t0)
+
+    if best_model is not None and best_cnt >= max(10, int(0.1 * len(es))):
+        s, R, t = best_model
+        res = np.linalg.norm(src @ R.T * s + t - dst, axis=1)
+        keep = res < max(ransac_thresh, 2.5 * float(np.median(res)))
+        if int(keep.sum()) < 10:
+            keep = np.ones(n, bool)
+    else:
+        keep = np.ones(n, bool)
+
+    s, R, t = umeyama(src[keep], dst[keep], scale)
     for _ in range(rounds):
         s, R, t = umeyama(src[keep], dst[keep], scale)
         res = np.linalg.norm(src @ R.T * s + t - dst, axis=1)
-        keep = res < max(0.01, 2.5 * float(np.median(res[keep])))
+        nxt_keep = res < max(0.01, 2.5 * float(np.median(res[keep])))
+        if int(nxt_keep.sum()) < 10:
+            break
+        keep = nxt_keep
+    # 最終的な keep 集合で再当てはめして整合する残差を返す
+    s, R, t = umeyama(src[keep], dst[keep], scale)
+    res = np.linalg.norm(src @ R.T * s + t - dst, axis=1)
     return s, R, t, res[keep]
 
 
@@ -93,12 +132,15 @@ def _rodrigues(w: np.ndarray) -> np.ndarray:
     return np.eye(3) + np.sin(th) * k + (1 - np.cos(th)) * k @ k
 
 
+def _huber_cost(d: np.ndarray, delta: float) -> float:
+    return float(np.where(d <= delta, 0.5 * d * d, delta * (d - 0.5 * delta)).sum())
+
+
 def global_refine(clouds: list[np.ndarray], Rs: list[np.ndarray], ts: list[np.ndarray], rounds: int = 12,
                   reach: tuple[float, float] = (0.30, 0.05), min_pairs: int = 1500) -> tuple[list[np.ndarray], list[np.ndarray], list[dict]]:
     """すべての範囲を同時に合わせ直す（回転と移動だけ。最初の範囲は動かさない）。
 
-    隣どうしを順につなぐだけだと、ずれが先へ行くほど溜まる。部屋を一周して戻ってくると、最初と最後が同じ場所を写しているのに合わない。
-    ここでは、重なっている範囲の組すべてで近い点どうしを組にし、全部の組のずれの合計が減るように、各範囲を少しずつ動かす。
+    K >= 2 で実行し、Huber ロバスト重み＋Levenberg-Marquardt 減衰（コスト増加時は減衰を強めて発散を防ぐ）で最適化する。
     clouds[k] は範囲 k の点（その範囲の座標、大きさは合わせた後）、Rs[k], ts[k] は範囲 k → 全体の座標への回転と移動（順につないだ結果）。
     """
     from scipy.spatial import cKDTree
@@ -106,14 +148,18 @@ def global_refine(clouds: list[np.ndarray], Rs: list[np.ndarray], ts: list[np.nd
     K = len(clouds)
     Rs, ts = [r.copy() for r in Rs], [t.copy() for t in ts]
     used: list[dict] = []
-    if K < 3:
+    if K < 2:
         return Rs, ts, used
+    lam = 1e-4
     for it in range(rounds):
         thr = reach[0] + (reach[1] - reach[0]) * it / max(1, rounds - 1)
+        delta = max(0.02, 0.5 * thr)
         world = [c @ r.T + t for c, r, t in zip(clouds, Rs, ts)]
         trees = [cKDTree(w) for w in world]
         H, g = np.zeros((6 * K, 6 * K)), np.zeros(6 * K)
         used = []
+        pair_refs: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+        cur_cost = 0.0
         for a in range(K):
             for b in range(a + 1, K):
                 q = world[b][::3]
@@ -121,27 +167,59 @@ def global_refine(clouds: list[np.ndarray], Rs: list[np.ndarray], ts: list[np.nd
                 ok = np.isfinite(d)
                 if ok.sum() < min_pairs:
                     continue
-                pa, pb = world[a][nn[ok]], q[ok]
-                used.append({"a": a, "b": b, "pairs": int(ok.sum()), "median_mm": round(float(np.median(d[ok])) * 1000, 1)})
+                idx_a = nn[ok]
+                idx_b = np.flatnonzero(ok) * 3
+                pa, pb = world[a][idx_a], world[b][idx_b]
+                d_ok = d[ok]
+                used.append({"a": a, "b": b, "pairs": int(ok.sum()), "median_mm": round(float(np.median(d_ok)) * 1000, 1)})
+                pair_refs.append((a, b, idx_a, idx_b))
+                cur_cost += _huber_cost(d_ok, delta)
+                # Huber ロバスト重み w = min(1, delta / d)
+                w = np.minimum(1.0, delta / np.maximum(d_ok, 1e-6))
                 # 残差 r = (pa + ωa×pa + δa) − (pb + ωb×pb + δb)。ω×p = −[p]× ω
                 r = pa - pb
                 Ja = np.concatenate([-_skew(pa), np.broadcast_to(np.eye(3), (len(pa), 3, 3))], -1)   # (N,3,6)
                 Jb = np.concatenate([-_skew(pb), np.broadcast_to(np.eye(3), (len(pb), 3, 3))], -1)
+                wJa, wJb = Ja * w[:, None, None], Jb * w[:, None, None]
                 sa, sb = slice(6 * a, 6 * a + 6), slice(6 * b, 6 * b + 6)
-                H[sa, sa] += np.einsum("nij,nik->jk", Ja, Ja); H[sb, sb] += np.einsum("nij,nik->jk", Jb, Jb)
-                hab = np.einsum("nij,nik->jk", Ja, Jb)
+                H[sa, sa] += np.einsum("nij,nik->jk", wJa, Ja); H[sb, sb] += np.einsum("nij,nik->jk", wJb, Jb)
+                hab = np.einsum("nij,nik->jk", wJa, Jb)
                 H[sa, sb] -= hab; H[sb, sa] -= hab.T
-                g[sa] += np.einsum("nij,ni->j", Ja, r); g[sb] -= np.einsum("nij,ni->j", Jb, r)
+                g[sa] += np.einsum("nij,ni->j", wJa, r); g[sb] -= np.einsum("nij,ni->j", wJb, r)
         if not used:
             break
-        # 最初の範囲は固定。どの組にも入らなかった範囲は動かさない（対角に小さな値を足して解を 0 にする）
+        # 最初の範囲は固定。LM 減衰でコストが下がるステップだけ採用する
         free = np.arange(6, 6 * K)
-        Hf = H[np.ix_(free, free)] + np.eye(len(free)) * 1e-6 * max(1.0, float(np.trace(H)) / (6 * K))
-        x = np.zeros(6 * K)
-        x[free] = np.linalg.solve(Hf, -g[free])
-        for k in range(1, K):
-            dR = _rodrigues(x[6 * k:6 * k + 3])
-            Rs[k], ts[k] = dR @ Rs[k], dR @ ts[k] + x[6 * k + 3:6 * k + 6]
+        H_free = H[np.ix_(free, free)]
+        g_free = g[free]
+        diag_scale = max(1.0, float(np.trace(H_free)) / max(len(free), 1))
+        accepted = False
+        for _ in range(5):
+            Hf = H_free + np.eye(len(free)) * (lam * diag_scale)
+            try:
+                xf = np.linalg.solve(Hf, -g_free)
+            except np.linalg.LinAlgError:
+                lam *= 10.0
+                continue
+            cand_Rs, cand_ts = [Rs[0]], [ts[0]]
+            for k in range(1, K):
+                xk = xf[6 * (k - 1):6 * k]
+                dR = _rodrigues(xk[:3])
+                cand_Rs.append(dR @ Rs[k])
+                cand_ts.append(dR @ ts[k] + xk[3:6])
+            cand_world = [c @ r.T + t for c, r, t in zip(clouds, cand_Rs, cand_ts)]
+            new_cost = 0.0
+            for a, b, idx_a, idx_b in pair_refs:
+                dd = np.linalg.norm(cand_world[a][idx_a] - cand_world[b][idx_b], axis=1)
+                new_cost += _huber_cost(dd, delta)
+            if new_cost <= cur_cost + 1e-9:
+                Rs, ts = cand_Rs, cand_ts
+                lam = max(1e-6, lam * 0.5)
+                accepted = True
+                break
+            lam *= 10.0
+        if not accepted:
+            continue
     return Rs, ts, used
 
 
@@ -160,12 +238,28 @@ def _split_views(raw: dict) -> list[dict]:
     return out
 
 
-def _shared_pairs(a: dict, b: dict) -> tuple[np.ndarray, np.ndarray]:
-    """同じ写真を 2 つの範囲で復元したもの a, b から、両方で有効な画素の 3D 位置の組（b 側, a 側）を返す。"""
+def _shared_pairs(a: dict, b: dict, conf_drop_pct: float = 15.0) -> tuple[np.ndarray, np.ndarray]:
+    """同じ写真を 2 つの範囲で復元したもの a, b から、両方で有効な画素の 3D 位置の組（b 側, a 側）を返す。
+    信頼度にばらつきがある場合は低信頼の下位点を除いて対応を取る。"""
     both = a["mask"] & b["mask"]
     ia = np.cumsum(a["mask"]) - 1
     ib = np.cumsum(b["mask"]) - 1
-    return b["points"][ib[both]].astype(np.float64), a["points"][ia[both]].astype(np.float64)
+    pa, pb = a["points"][ia[both]].astype(np.float64), b["points"][ib[both]].astype(np.float64)
+    ca, cb = a["conf"][ia[both]], b["conf"][ib[both]]
+    if len(pa) >= 200 and (float(ca.max() - ca.min()) > 1e-6 or float(cb.max() - cb.min()) > 1e-6):
+        cmin = np.minimum(ca, cb)
+        keep = cmin >= np.percentile(cmin, conf_drop_pct)
+        if int(keep.sum()) >= 100:
+            return pb[keep], pa[keep]
+    return pb, pa
+
+
+def _high_conf_cloud(views: list[dict], stride: int = 23, conf_drop_pct: float = 15.0) -> np.ndarray:
+    pts = np.concatenate([v["points"] for v in views])
+    cf = np.concatenate([v["conf"] for v in views])
+    if len(pts) >= 500 and float(cf.max() - cf.min()) > 1e-6:
+        pts = pts[cf >= np.percentile(cf, conf_drop_pct)]
+    return pts[::stride].astype(np.float64)
 
 
 def merge_raws(raws: list[dict], shared: int = N_SHARED, match_scale: bool = False) -> dict:
@@ -182,7 +276,7 @@ def merge_raws(raws: list[dict], shared: int = N_SHARED, match_scale: bool = Fal
     links, prev_views, prev_cloud = [], None, None
     for k, raw in enumerate(raws):
         views = _split_views(raw)
-        cloud = np.concatenate([v["points"][::23] for v in views]).astype(np.float64)
+        cloud = _high_conf_cloud(views)
         if k > 0:
             src, dst = [], []
             for a, b in zip(prev_views[-shared:], views[:shared]):

@@ -108,3 +108,44 @@ def test_load_capture_refuses_when_ar_disagrees_everywhere(tmp_path, monkeypatch
                                                                "frame_ids": [f"{i:03d}" for i in range(5)], "segments": [], "pairs": []})
     with pytest.raises(CaptureError):
         load_capture(tmp_path)
+
+
+def test_compare_pair_uses_separate_K_b_and_inlier_parallax():
+    """フレームごとに焦点距離が少し違う場合や外れ対応点が混じる純回転でも、誤判定しないこと。"""
+    rng = np.random.default_rng(7)
+    P = np.c_[rng.uniform(-1.5, 1.5, 300), rng.uniform(-1, 1, 300), rng.uniform(2.5, 4.0, 300)]
+    a, b = _cam([0, 0, 0]), _cam([0.3, 0, 0.05], yaw_deg=4)
+    Kb = np.array([[840.0, 0, 480], [0, 840.0, 270], [0, 0, 1]])
+    pa = _project(a, P)
+    pc_b = (P - b[:3, 3]) @ b[:3, :3]
+    uv_b = pc_b @ Kb.T
+    pb = uv_b[:, :2] / uv_b[:, 2:3]
+    res = compare_pair(a, b, K, pa, pb, K_b=Kb)
+    assert res["status"] == "ok" and res["rot_err_deg"] < 0.5 and res["dir_err_deg"] < 3.0
+
+    # 低視差ペアに 55% の外れ対応点を混ぜても、recoverPose 内点だけで視差を測るため dir_err_deg を誤計算しない
+    # （全対応点の中央値だと外れ値で視差が 8px を超えて誤判定する条件）
+    K_wide = np.array([[300.0, 0, 480], [0, 300.0, 270], [0, 0, 1]])
+    b_rot = _cam([0.07, 0, 0], yaw_deg=4)  # base=7cm (>5cm), z≈3.5m -> 真の視差 ≈ 6px (< 8px)
+    P_mid = np.c_[rng.uniform(-2.0, 2.0, 300), rng.uniform(-1.5, 1.5, 300), rng.uniform(3.0, 4.5, 300)]
+    def _proj_w(T, pts):
+        pc = (pts - T[:3, 3]) @ T[:3, :3]
+        uv = pc @ K_wide.T
+        return uv[:, :2] / uv[:, 2:3]
+    pa_r, pb_r = _proj_w(a, P_mid), _proj_w(b_rot, P_mid)
+    pa_r[:160] += rng.uniform(40, 120, (160, 2))  # 53% の外れ点
+    res_rot = compare_pair(a, b_rot, K_wide, pa_r, pb_r)
+    assert res_rot["status"] == "ok" and res_rot["parallax_px"] < ar_check.MIN_PARALLAX_PX
+    assert "dir_err_deg" not in res_rot
+
+
+def test_read_gray_handles_non_ascii_path(tmp_path):
+    """Windows の非 ASCII パス（日本語フォルダ名）でも画像を読み込めること。"""
+    from PIL import Image
+
+    d = tmp_path / "テスト日本語"
+    d.mkdir()
+    p = d / "000.jpg"
+    Image.new("RGB", (64, 48), (120, 130, 140)).save(p, "JPEG")
+    im = ar_check._read_gray(p)
+    assert im is not None and im.shape == (48, 64)

@@ -186,7 +186,109 @@ def test_non_right_corner_is_rectified_keeping_wall_lengths():
     v = np.array(res.outline)
     ext = np.sort(v.max(axis=0) - v.min(axis=0))
     assert abs(ext[0] - 3.0) < 0.04 and abs(ext[1] - 4.0) < 0.04
-    assert np.linalg.det(res.T_room_from_world[:3, :3]) > 0.9
+    assert np.isclose(np.linalg.det(res.T_room_from_world[:3, :3]), 1.0, atol=1e-6)
+    assert np.allclose(res.T_room_from_world[:3, :3] @ res.T_room_from_world[:3, :3].T, np.eye(3), atol=1e-6)
+
+
+def test_cluster_1d_bounds_span_and_min_edge_removes_tiny_spike():
+    """小さな段差の連鎖で大きな出っ張りが潰れないこと、min_edge 未満の短い突起が吸収されること。"""
+    from roomfit.structure import _cluster_1d
+
+    vals = np.array([0.0, 0.035, 0.070, 0.105])
+    out = _cluster_1d(vals, np.ones(4), tol=0.04)
+    assert out.max() - out.min() > 0.05  # 単連結のように 1 点へ潰れない
+
+    # 3cm の細いスパイクは min_edge=0.05 で消え、30cm の柱は残る
+    v = np.array([[0, 0], [2, 0], [2, -0.03], [2.03, -0.03], [2.03, 0], [4, 0],
+                  [4, 1], [3.7, 1], [3.7, 1.4], [4, 1.4], [4, 3], [0, 3]], float)
+    simp = simplify_rectilinear(v, tol=0.02, min_edge=0.05)
+    assert len(simp) == 8
+
+
+def test_world_far_from_origin_is_centered_for_int16_xyz():
+    """世界原点が 100m 離れていても部屋座標の X/Z が原点付近へ寄り、int16 mm 変換が溢れないこと。"""
+    from roomfit.worker import XYZ_INVALID, encode_xyz_mm
+
+    pts, cams = make_room()
+    pw, poses = to_world(pts, cams)
+    shift = np.array([120.0, -5.0, -180.0])
+    poses[:, :3, 3] += shift
+    res = build_room_structure(pw + shift, poses, _cam_index(pw + shift, poses))
+    T = res.T_room_from_world
+    room_pts = (pw + shift) @ T[:3, :3].T + T[:3, 3]
+    assert np.abs(room_pts).max() < 10.0
+    q = np.frombuffer(encode_xyz_mm(room_pts[:16].reshape(4, 4, 3)), dtype="<i2")
+    assert (q != XYZ_INVALID).all()
+
+
+def test_carve_free_clamps_extreme_outlier_ray():
+    from roomfit.structure import _carve_free
+
+    cams = np.array([[0.0, 0.0]])
+    pts = np.array([[1.0, 0.0], [5000.0, 0.0]])  # 5km 先の異常点があってもハングしない
+    free = _carve_free(cams, pts, np.array([0, 0]), np.array([-0.5, -0.5]), 0.05, (40, 40))
+    assert free.any()
+
+
+def test_photo_mvconf_denoiser_and_low_coverage_fallback(tmp_path):
+    """写真のみ多視点ジョブで mvconf >= 0.25 が矛盾点を除き、通過率 <25% や AR 姿勢ありでは安全にフォールバックすること。"""
+    from roomfit.worker import XYZ_INVALID, compute_photo_mvconf_masks, export_views, view_grids
+
+    H, W = 32, 40
+    K = np.array([[50.0, 0.0, W / 2.0], [0.0, 50.0, H / 2.0], [0.0, 0.0, 1.0]])
+    u, v = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+
+    def _make_raw(depths_per_view, posed=False):
+        poses, pts, bits = [], [], []
+        for i, z in enumerate(depths_per_view):
+            c2w = np.eye(4, dtype=np.float64)
+            c2w[:3, 3] = [0.15 * i, 0.0, 0.0]  # 3 カメラが横移動しながら同じ奥壁 z=2.0m を見る
+            x_cam = (u - K[0, 2]) / K[0, 0] * z
+            y_cam = (v - K[1, 2]) / K[1, 1] * z
+            p_cam = np.stack([x_cam, y_cam, z], axis=-1).reshape(-1, 3)
+            p_w = (p_cam @ c2w[:3, :3].T + c2w[:3, 3]).astype(np.float32)
+            poses.append(c2w)
+            pts.append(p_w)
+            bits.append(np.packbits(np.ones(H * W, dtype=bool)))
+        meta = {"model": "test"}
+        if posed:
+            meta["ar_frames"] = {"ids": ["000", "001", "002"], "posed": [True, True, True]}
+        return {
+            "points": np.concatenate(pts),
+            "cam2world": np.stack(poses),
+            "intrinsics": np.stack([K] * len(depths_per_view)),
+            "image_hw": np.array([[H, W]] * len(depths_per_view)),
+            "valid_bits": np.concatenate(bits),
+            "view_images": np.zeros((len(depths_per_view), H, W, 3), dtype=np.uint8),
+            "meta": meta,
+        }
+
+    # 1) 正常ケース: view 0 の中央ブロックだけ矛盾した手前ゴミ (0.6m) → mvconf >= 0.25 がゴミを除去し他は保持
+    z0 = np.full((H, W), 2.0, dtype=np.float32)
+    z0[10:22, 12:28] = 0.6
+    z1 = np.full((H, W), 2.0, dtype=np.float32)
+    z2 = np.full((H, W), 2.0, dtype=np.float32)
+    raw_ok = _make_raw([z0, z1, z2])
+    pt_ok, vmasks, diag = compute_photo_mvconf_masks(raw_ok)
+    assert diag["applied"] is True and pt_ok is not None and vmasks is not None
+    assert not vmasks[0][16, 20]          # 矛盾ブロックの中心は除外される
+    assert vmasks[0][4, 20]               # 整合する壁面は残る
+    export_views(view_grids(raw_ok), raw_ok["view_images"], np.eye(4), tmp_path, extra_masks=vmasks)
+    q0 = np.frombuffer((tmp_path / "views" / "000.xyz").read_bytes(), dtype="<i2").reshape(H, W, 3)
+    assert (q0[16, 20] == XYZ_INVALID).all() and (q0[4, 20] != XYZ_INVALID).all()
+
+    # 2) ARCore posed ジョブはスキップされる
+    pt_ar, _, diag_ar = compute_photo_mvconf_masks(_make_raw([z0, z1, z2], posed=True))
+    assert pt_ar is None and diag_ar["applied"] is False and diag_ar["reason"] == "ar_posed"
+
+    # 3) 通過率 < 25%（視錐台は重なるが 3 視点がまったく別の奥行きを報告）→ 安全に None へフォールバック
+    zb = [np.full((H, W), d, dtype=np.float32) for d in (1.5, 2.5, 3.5)]
+    for arr in zb:
+        arr[0, 0] = 1.0
+        arr[0, 1] = 4.0  # 各視点の near..far を 1..4m にそろえて視錐台を交差させる
+    raw_bad = _make_raw(zb)
+    pt_fb, vmasks_fb, diag_fb = compute_photo_mvconf_masks(raw_bad)
+    assert pt_fb is None and vmasks_fb is None and diag_fb["applied"] is False and diag_fb["reason"] == "low_coverage"
 
 
 def test_right_corner_is_left_untouched():

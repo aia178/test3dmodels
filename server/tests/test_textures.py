@@ -105,3 +105,21 @@ def test_protected_region_not_fully_seen_by_any_photo_is_not_forced():
     plain = make_surfaces(OUTLINE, BACK, 2.4, views)["walls"][0]
     prot = make_surfaces(OUTLINE, BACK, 2.4, views, protect={2: [PLATE_BOX]})["walls"][0]
     assert prot["protected"][0]["view"] is None and np.array_equal(prot["image"], plain["image"])
+
+
+def test_nan_masked_occluder_does_not_bleed_and_backside_camera_rejected():
+    """NaN でマスクされた手前物体の画素が壁に滲まないこと、および壁の裏側からのカメラが除外されること。"""
+    vd = _camera_view(occluder=False)
+    # 緑の帯を写真に描き、対応する grid_room を NaN（モデルがエッジ/手前物体でマスクした状態）にする
+    vd.photo[100:140, 140:180] = (20, 230, 20)
+    vd.grid_room[100:140, 140:180] = np.nan
+    s = make_surfaces(OUTLINE, BACK, 2.4, [vd])
+    im = s["walls"][0]["image"].astype(float)
+    green = (im[..., 1] > 150) & (im[..., 0] < 100) & (im[..., 2] < 100)
+    assert green.sum() == 0
+
+    # 壁 z=2 の裏側 (z=4) から壁を見るカメラは除外され、coverage=0 になること
+    back_vd = _camera_view(occluder=False)
+    back_vd.cam2room[:3, 3] = [0.0, 1.2, 4.0]
+    s_back = make_surfaces(OUTLINE, BACK, 2.4, [back_vd])
+    assert s_back["walls"][0]["coverage"] == 0.0

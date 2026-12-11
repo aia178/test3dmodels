@@ -1046,9 +1046,12 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "mapanything" },
     { name = "numpy" },
+    { name = "opencv-python-headless" },
     { name = "pillow" },
+    { name = "pillow-heif" },
     { name = "psutil" },
     { name = "python-multipart" },
     { name = "scipy" },
@@ -1068,9 +1071,12 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "mapanything", git = "https://github.com/facebookresearch/map-anything.git" },
     { name = "numpy", specifier = ">=1.26,<3" },
+    { name = "opencv-python-headless", specifier = ">=4.10" },
     { name = "pillow", specifier = ">=10" },
+    { name = "pillow-heif", specifier = ">=0.18" },
     { name = "psutil", specifier = ">=7.2.2" },
     { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "scipy", specifier = ">=1.11" },

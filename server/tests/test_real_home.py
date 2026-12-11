@@ -29,7 +29,8 @@ def test_corner_is_detected_and_rectified(room):
     d = room["diagnostics"]
     assert d["rectified"] and 83 < d["wall_corner_angle_deg"] < 88
     R = np.array(room["T_room_from_world"])[:3, :3]
-    assert np.linalg.det(R) > 0.9  # 鏡映なし
+    assert np.isclose(np.linalg.det(R), 1.0, atol=1e-5)  # 厳密な SO(3) 回転（せん断・鏡映なし）
+    assert np.allclose(R @ R.T, np.eye(3), atol=1e-5)
 
 
 def test_two_walls_observed_and_rest_unknown(room):
@@ -37,7 +38,7 @@ def test_two_walls_observed_and_rest_unknown(room):
     assert st.count("observed") >= 2 and "unobserved" in st
     ol = np.array(room["outline"])
     lens = sorted(float(np.linalg.norm(ol[(i + 1) % len(ol)] - ol[i])) for i in range(len(ol)) if st[i] == "observed")
-    assert 1.2 < lens[0] < 1.4      # クローゼットのある壁（撮れた範囲）: 約 1.3m
+    assert 1.2 < lens[-2] < 1.4     # クローゼットのある壁（撮れた範囲）: 約 1.3m（実在する 13.7cm 段差も保持される）
     assert lens[-1] > 2.0           # 引き戸のある壁（撮れた範囲）: 2m 以上
 
 

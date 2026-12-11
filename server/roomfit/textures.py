@@ -38,7 +38,27 @@ class ViewData:
     K: np.ndarray               # 3×3、モデルの画素
     grid_room: np.ndarray       # H×W×3、モデルが各画素で見ている点（無い所は NaN）
     photo: np.ndarray           # 元の写真（向きは見たまま）H0×W0×3 uint8
-    to_photo: tuple[float, float, float, float]   # (s, ox, oy, k): 元の写真の画素 = ((モデルの画素 + o) / s) * k
+    to_photo: tuple             # (sx, sy, ox, oy, kx, ky) または互換 4 要素 (s, ox, oy, k)
+
+
+def _unpack_photo_mapping(to_photo: tuple) -> tuple[float, float, float, float, float, float]:
+    if len(to_photo) == 6:
+        sx, sy, ox, oy, kx, ky = to_photo
+        return float(sx), float(sy), float(ox), float(oy), float(kx), float(ky)
+    s, ox, oy, k = to_photo
+    return float(s), float(s), float(ox), float(oy), float(k), float(k)
+
+
+def model_to_photo_xy(um: np.ndarray, vm: np.ndarray, to_photo: tuple) -> tuple[np.ndarray, np.ndarray]:
+    """モデル画素の縁座標（画素 i の中心が i+0.5）→ 元写真の縁座標（画素 i の中心が i+0.5）。"""
+    sx, sy, ox, oy, kx, ky = _unpack_photo_mapping(to_photo)
+    return (um + ox) / sx * kx, (vm + oy) / sy * ky
+
+
+def photo_to_model_xy(xp: np.ndarray, yp: np.ndarray, to_photo: tuple) -> tuple[np.ndarray, np.ndarray]:
+    """元写真の縁座標（画素 i の中心が i+0.5）→ モデル画素の縁座標（画素 i の中心が i+0.5）。"""
+    sx, sy, ox, oy, kx, ky = _unpack_photo_mapping(to_photo)
+    return xp / kx * sx - ox, yp / ky * sy - oy
 
 
 @dataclass
@@ -48,13 +68,18 @@ class _OnPlane:
     ok: np.ndarray              # その写真から色を取ってよいか
     frontal: np.ndarray         # 正面から見ている度合い（1 が真正面）
     edge: np.ndarray            # 元の写真の端からの距離（長い辺に対する割合）
-    xb: np.ndarray              # 元の写真の画素（横）
-    yb: np.ndarray              # 元の写真の画素（縦）
+    xb: np.ndarray              # 元の写真の画素（横、画素中心が i+0.5）
+    yb: np.ndarray              # 元の写真の画素（縦、画素中心が i+0.5）
     photo: np.ndarray
 
     def texture(self, shape: tuple[int, int]) -> np.ndarray:
-        H0, W0 = self.photo.shape[:2]
-        return self.photo[np.clip(self.yb.astype(int), 0, H0 - 1), np.clip(self.xb.astype(int), 0, W0 - 1)].reshape(*shape, 3).astype(np.float64)
+        import cv2
+
+        # OpenCV の remap は画素中心が 0.0 始まりなので、縁座標 (i+0.5) から 0.5 を引く
+        map_x = (self.xb.reshape(shape) - 0.5).astype(np.float32)
+        map_y = (self.yb.reshape(shape) - 0.5).astype(np.float32)
+        return cv2.remap(self.photo, map_x, map_y, interpolation=cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_REPLICATE).astype(np.float64)
 
 
 def _project(origin: np.ndarray, e1: np.ndarray, e2: np.ndarray, normal: np.ndarray, plane_pts: np.ndarray, vd: ViewData, idx: int) -> _OnPlane | None:
@@ -85,19 +110,18 @@ def _project(origin: np.ndarray, e1: np.ndarray, e2: np.ndarray, normal: np.ndar
     q = np.c_[plane_pts, np.ones(len(plane_pts))] @ H.T
     um, vm = q[:, 0] / q[:, 2], q[:, 1] / q[:, 2]
     ok = (q[:, 2] > 0) & (um >= 0) & (um < wm - 1) & (vm >= 0) & (vm < hm - 1)
-    # その画素で写真が見ている点が、平面の上にあるか（手前に物がある、別の物を見ている所は使わない）
+    # その画素で写真が見ている点が、平面の上にあるか（NaN でマスクされた手前物体の輪郭や、壁より手前・奥の点は使わない）
     ui, vi = np.clip(um.astype(int), 0, wm - 1), np.clip(vm.astype(int), 0, hm - 1)
     Q = vd.grid_room[vi, ui]
     dq = np.abs((Q - origin) @ normal)
-    ok &= ~(np.isfinite(dq) & (dq > OCCLUDE_M))
-    # 正面から見ているか（並べる順と、浅すぎる角度の除外に使う）
+    ok &= np.isfinite(dq) & (dq <= OCCLUDE_M)
+    # 面の内側（normal の向き側）から正面寄りに見ているか（裏側の壁・仕切り越しのカメラを除外）
     cam = vd.cam2room[:3, 3]
     P = origin + plane_pts[:, :1] * e1 + plane_pts[:, 1:] * e2
     ray = P - cam; ray /= np.maximum(np.linalg.norm(ray, axis=1, keepdims=True), 1e-9)
-    frontal = np.abs(ray @ normal)
+    frontal = -(ray @ normal)
     ok &= frontal > MIN_FRONTAL
-    s, ox, oy, k = vd.to_photo
-    xb, yb = (um + ox) / s * k, (vm + oy) / s * k
+    xb, yb = model_to_photo_xy(um, vm, vd.to_photo)
     H0, W0 = vd.photo.shape[:2]
     ok &= (xb >= 0) & (xb < W0 - 1) & (yb >= 0) & (yb < H0 - 1)
     edge = np.minimum(np.minimum(xb, W0 - 1 - xb), np.minimum(yb, H0 - 1 - yb)) / max(H0, W0)
@@ -105,8 +129,9 @@ def _project(origin: np.ndarray, e1: np.ndarray, e2: np.ndarray, normal: np.ndar
 
 
 def _render_plane(origin: np.ndarray, e1: np.ndarray, e2: np.ndarray, S1: np.ndarray, S2: np.ndarray, views: list[ViewData],
-                  shape: tuple[int, int], res_m: float = MIN_RES, protect: list | None = None, seam_band: bool = True) -> dict:
-    """平面 origin + s1·e1 + s2·e2 の上の点（S1, S2）の色を、写真から取る。
+                  shape: tuple[int, int], res_m: float = MIN_RES, protect: list | None = None, seam_band: bool = True,
+                  normal: np.ndarray | None = None) -> dict:
+    """平面 origin + s1·e1 + s2·e2 の上の点（S1, S2）の色を、写真から取る。normal は部屋の内側向き法線。
 
     protect: 保護領域（この平面の画像の画素で (左, 上, 右, 下)）の並び。seam_band=False は比べるため（境目を保護領域の縁にそのまま置く）。
     戻り値: {"image": H×W×3, "done": 色が取れたか H×W, "src": 各画素を塗った写真の番号（views の番号、無ければ -1）H×W,
@@ -114,7 +139,10 @@ def _render_plane(origin: np.ndarray, e1: np.ndarray, e2: np.ndarray, S1: np.nda
     """
     import cv2
 
-    normal = np.cross(e1, e2); normal /= np.linalg.norm(normal)
+    if normal is None:
+        normal = np.cross(e1, e2)
+    normal = np.asarray(normal, dtype=np.float64)
+    normal = normal / np.linalg.norm(normal)
     plane_pts = np.stack([S1, S2], -1).astype(np.float64)
     per = [p for i, vd in enumerate(views) if (p := _project(origin, e1, e2, normal, plane_pts, vd, i)) is not None]
     # 正面から広く見ている写真を優先する
@@ -173,8 +201,10 @@ def _paint_protected(box, per: list[_OnPlane], img: np.ndarray, done: np.ndarray
         return a[flat].reshape(hh, ww)
 
     def tex_of(p):
-        H0, W0 = p.photo.shape[:2]
-        return p.photo[np.clip(win(p.yb).astype(int), 0, H0 - 1), np.clip(win(p.xb).astype(int), 0, W0 - 1)].astype(np.float64)
+        map_x = (win(p.xb) - 0.5).astype(np.float32)
+        map_y = (win(p.yb) - 0.5).astype(np.float32)
+        return cv2.remap(p.photo, map_x, map_y, interpolation=cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_REPLICATE).astype(np.float64)
 
     def gray(x):
         return cv2.cvtColor(np.clip(x, 0, 255).astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
@@ -345,16 +375,22 @@ def make_surfaces(outline: list, edge_status: list, ceiling: float | None, views
     res = max(MIN_RES, max(W, D) / MAX_SIDE)
     nu, nv = max(2, int(W / res)), max(2, int(D / res))
     uu, vv = np.meshgrid(x0 + (np.arange(nu) + 0.5) * W / nu, z0 + (np.arange(nv) + 0.5) * D / nv)
-    r = _render_plane(np.zeros(3), np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]), uu.ravel(), vv.ravel(), views, (nv, nu), res)
+    r = _render_plane(np.zeros(3), np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]),
+                      uu.ravel(), vv.ravel(), views, (nv, nu), res, normal=np.array([0.0, 1.0, 0.0]))
     out["floor"] = {"image": r["image"], "coverage": round(float(r["done"].mean()), 3), "bbox": [float(x0), float(z0), float(x1), float(z1)]}
     if details:
         out["floor"].update(src=r["src"], res=res)
     return out
 
 
-def photo_mapping(model_hw: tuple[int, int], pre_wh: tuple[int, int], photo_wh: tuple[int, int]) -> tuple[float, float, float, float]:
-    """モデルの画素 → 元の写真の画素 の対応。前処理（長い辺 1024 へ縮小）→ モデル（縦横比を保って縮小し、はみ出しを中央で切る）。"""
+def photo_mapping(model_hw: tuple[int, int], pre_wh: tuple[int, int], photo_wh: tuple[int, int]) -> tuple[float, float, float, float, float, float]:
+    """モデルの画素 → 元の写真の画素 の対応。
+    MapAnything の cropping.py と一致するよう、np.floor による整数リサイズと整数中央クロップ、縦横別の倍率 (sx, sy, ox, oy, kx, ky) を返す。"""
     hm, wm = model_hw
     Ws, Hs = pre_wh
-    s = max(wm / Ws, hm / Hs)
-    return s, (Ws * s - wm) / 2, (Hs * s - hm) / 2, photo_wh[0] / Ws
+    scale_final = max(wm / Ws, hm / Hs) + 1e-8
+    rw = max(wm, int(np.floor(Ws * scale_final)))
+    rh = max(hm, int(np.floor(Hs * scale_final)))
+    left = (rw - wm) // 2
+    top = (rh - hm) // 2
+    return rw / Ws, rh / Hs, float(left), float(top), photo_wh[0] / Ws, photo_wh[1] / Hs

@@ -73,4 +73,56 @@ describe('ほかの写真でも測ってまとめる', () => {
     const a = snapToEdge(img, { u: 31, v: 20 }, { u: 69, v: 20 })!, b = snapToEdge(img, { u: 69, v: 20 }, { u: 31, v: 20 })!;
     expect(measureInOtherViews([far], a, b)).toEqual([]);
   });
+
+  it('findNearest は 4.5cm 程度の視点間ずれでも対応画素を見つけられる（既定 6cm）', () => {
+    const q = findNearest(scene(), { x: 0.505, y: 0.195, z: 1.995 });
+    expect(q).not.toBeNull();
+    expect(q!.u).toBeCloseTo(50.5, 0);
+  });
+});
+
+describe('端吸い付けの安全ガード（距離重み・開口部除外・手前柱の維持）', () => {
+  it('近くに十分な端があるとき、少し強いだけの遠い影・モールに吸い取られない', () => {
+    const w = 100, h = 40, lum = new Float32Array(w * h), xyz = new Int16Array(w * h * 3);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      // x=30 に狙いの端（コントラスト 80）、x=20 に 10px 離れたやや強い影（コントラスト 95）
+      lum[i] = x < 20 ? 245 : x < 30 ? 150 : 70;
+      xyz[i * 3] = (x + 0.5) * 10; xyz[i * 3 + 1] = (h - y - 0.5) * 10; xyz[i * 3 + 2] = 2000;
+    }
+    const res = snapToEdge({ w, h, lum, xyz }, { u: 30.5, v: 20 }, { u: 70, v: 20 })!;
+    expect(res).not.toBeNull();
+    expect(res.u).toBeCloseTo(30, 0);
+  });
+
+  it('開口部（手前の壁の奥に遠い背景壁がある）では奥の壁へ外挿せず null を返す', () => {
+    const w = 100, h = 40, lum = new Float32Array(w * h), xyz = new Int16Array(w * h * 3);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const opening = x >= 30 && x < 70;
+      lum[i] = opening ? 90 : 210;
+      // 外側（壁の袖）は距離 1.5m (1px=0.8cm)、開口の内側は距離 3.5m の奥の壁 (1px=1.9cm)
+      const scaleMm = opening ? 19 : 8;
+      xyz[i * 3] = Math.round((x - 50) * scaleMm);
+      xyz[i * 3 + 1] = Math.round((20 - y) * scaleMm);
+      xyz[i * 3 + 2] = opening ? 3500 : 1500;
+    }
+    expect(snapToEdge({ w, h, lum, xyz }, { u: 30, v: 20 }, { u: 70, v: 20 })).toBeNull();
+  });
+
+  it('背景の遠い壁の手前に立つ柱（内側が手前）は引き続き正しく吸い付く', () => {
+    const w = 100, h = 40, lum = new Float32Array(w * h), xyz = new Int16Array(w * h * 3);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const pillar = x >= 30 && x < 70;
+      lum[i] = pillar ? 110 : 220;
+      const scaleMm = pillar ? 8 : 19;
+      xyz[i * 3] = Math.round((x - 50) * scaleMm);
+      xyz[i * 3 + 1] = Math.round((20 - y) * scaleMm);
+      xyz[i * 3 + 2] = pillar ? 1500 : 3500;
+    }
+    const a = snapToEdge({ w, h, lum, xyz }, { u: 31, v: 20 }, { u: 69, v: 20 });
+    expect(a).not.toBeNull();
+    expect(a!.z).toBeCloseTo(1.5, 2);
+  });
 });

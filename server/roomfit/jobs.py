@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import shutil
 import sqlite3
@@ -12,9 +13,50 @@ import time
 import uuid
 from pathlib import Path
 
+from PIL import Image
+
+try:
+    from pillow_heif import register_heif_opener
+
+    register_heif_opener()
+except ImportError:
+    pass
+
 PIPELINE_VERSION = "mapanything-apache/structure-v2"   # v2: 17 枚以上は範囲に分けて復元してつなぐ（写真の順番に意味がある）
 JOB_TIMEOUT_SEC = 3 * 60 * 60                           # 40 枚（4 範囲）で約 35 分。余裕を見て 3 時間
 ACTIVE = ("queued", "running")
+ALLOWED_UPLOAD_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".zip")
+
+
+def _exif_dt_bytes(data: bytes) -> str | None:
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            exif = im.getexif()
+            if not exif:
+                return None
+            sub = exif.get_ifd(0x8769)
+            for tag in (36867, 36868):
+                val = sub.get(tag) if sub else None
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            val = exif.get(306)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    except Exception:
+        return None
+    return None
+
+
+def sort_uploaded_files(files: list[tuple[str, bytes]]) -> list[tuple[str, bytes]]:
+    """複数枚の写真を EXIF 撮影日時（無ければファイル名順）で並べ替える。EXIF が 2 枚以上あるときだけ時刻順を使う。"""
+    if len(files) < 2 or any(Path(name).suffix.lower() == ".zip" for name, _ in files):
+        return list(files)
+    dts = [_exif_dt_bytes(b) for _, b in files]
+    if sum(d is not None for d in dts) < 2:
+        return list(files)
+    indexed = list(enumerate(zip(files, dts)))
+    indexed.sort(key=lambda item: (item[1][1] is None, item[1][1] or "", item[1][0][0], item[0]))
+    return [item[1][0] for item in indexed]
 
 
 def owner_hash(owner: str) -> str:
@@ -51,12 +93,15 @@ class JobStore:
         return self.jobs_dir / job_id
 
     # ------------------------------------------------------------ 操作
-    def create(self, owner: str, files: list[tuple[str, bytes]]) -> tuple[str, bool]:
+    def create(self, owner: str, files: list[tuple[str, bytes]], backend_tag: str = "cpu") -> tuple[str, bool]:
         """戻り値 (job_id, 既存の結果を再利用したか)。"""
+        files = sort_uploaded_files(files)
         h = hashlib.sha256()
         for digest in (hashlib.sha256(b).hexdigest() for _, b in files):   # 順番も入力の一部（範囲の分け方が変わる）
             h.update(digest.encode())
         h.update(PIPELINE_VERSION.encode())
+        if backend_tag and backend_tag != "cpu":
+            h.update(backend_tag.encode())
         input_hash = h.hexdigest()
         oh = owner_hash(owner)
         with self._lock, self._db() as db:
@@ -70,7 +115,7 @@ class JobStore:
             up = self.job_dir(job_id) / "upload"
             up.mkdir(parents=True)
             for i, (name, data) in enumerate(files):
-                ext = Path(name).suffix.lower() if Path(name).suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".zip") else ".jpg"
+                ext = Path(name).suffix.lower() if Path(name).suffix.lower() in ALLOWED_UPLOAD_EXTS else ".jpg"
                 (up / f"{i:03d}{ext}").write_bytes(data)
             db.execute(
                 "INSERT INTO jobs(id, owner, state, input_hash, pipeline, n_photos, created_at) VALUES(?,?,?,?,?,?,?)",
@@ -86,6 +131,7 @@ class JobStore:
         out = {k: row[k] for k in ("id", "state", "pipeline", "n_photos", "created_at", "started_at", "finished_at")}
         st = self._read_status(job_id)
         out["stage"] = st.get("stage") if row["state"] in ("running", "done", "failed") else None
+        out["has_mesh"] = (self.job_dir(job_id) / "mesh.glb").exists()
         if row["state"] == "running" and st.get("chunks"):   # 範囲に分けて復元しているとき: 何範囲中の何番目か
             out["chunk"], out["chunks"] = st.get("chunk"), st.get("chunks")
         if row["state"] == "failed":

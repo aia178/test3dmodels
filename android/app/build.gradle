@@ -27,4 +27,6 @@ android {
 dependencies {
     // ARCore。端末側の「Google Play Services for AR」と組み合わせて動く。
     implementation 'com.google.ar:core:1.48.0'
+    // ZIP 共有用の FileProvider
+    implementation 'androidx.core:core:1.15.0'
 }

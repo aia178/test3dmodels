@@ -84,14 +84,22 @@ export function Plan2D(props: PlanProps) {
       for (let z = Math.ceil(b.z0 / 0.5) * 0.5; z <= b.z1; z += 0.5) { const a = toScreen(v(b.x0, z)), c = toScreen(v(b.x1, z)); ctx.moveTo(a.x, a.y); ctx.lineTo(c.x, c.y); }
       ctx.stroke(); ctx.restore();
 
-      // 復元した点（床から 30cm〜150cm の高さだけ。壁の位置を見比べるため）
+      // 復元した点（床から 30cm〜150cm の高さだけ。先に高さ帯で絞ってから間引くことで、床・天井の点に描画枠を食われないようにする）
       if (P.cloud) {
         const s = room.scale.factor;
         ctx.fillStyle = C.cloud;
-        const n = P.cloud.length / 3, step = Math.max(1, Math.floor(n / 60000));
-        for (let i = 0; i < n; i += step) {
+        const n = P.cloud.length / 3;
+        let inBand = 0;
+        for (let i = 0; i < n; i++) {
+          const y = P.cloud[i * 3 + 1] * s;
+          if (y >= 0.3 && y <= 1.5) inBand++;
+        }
+        const step = Math.max(1, Math.floor(inBand / 60000));
+        let seen = 0;
+        for (let i = 0; i < n; i++) {
           const y = P.cloud[i * 3 + 1] * s;
           if (y < 0.3 || y > 1.5) continue;
+          if (seen++ % step !== 0) continue;
           ctx.fillRect(P.cloud[i * 3] * s * V.scale + V.ox, P.cloud[i * 3 + 2] * s * V.scale + V.oz, 1.5, 1.5);
         }
       }
